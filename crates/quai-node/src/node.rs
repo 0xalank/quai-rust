@@ -83,6 +83,8 @@ pub struct Options {
     pub stratum: crate::stratum::StratumConfig,
     /// The transaction pool (with state only).
     pub txpool: crate::cli::TxpoolOptions,
+    /// Local devnet pre-funded addresses (`--network local --dev-fund <ADDR>` only).
+    pub dev_fund: Vec<quai_primitives::transaction::Address>,
 }
 
 /// SIGINT and SIGTERM set `stop`; the code is 130 or 143. A second signal
@@ -279,22 +281,27 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         .iter()
         .map(|p| p.parse::<Multiaddr>().map_err(|e| format!("peer {p}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    if o.public {
+    // Standalone `--network local` devnet mode when no peers are supplied.
+    let local_standalone = o.network == "local" && peer_addrs.is_empty();
+    if !o.dev_fund.is_empty() && o.network != "local" {
+        return Err("--dev-fund is only permitted with --network local".into());
+    }
+    if o.public && !local_standalone {
         peers::public_allowed().map_err(|e| format!("public peers: {e}"))?;
     }
-    if !o.public && peer_addrs.is_empty() {
+    if !o.public && peer_addrs.is_empty() && !local_standalone {
         return Err("no peers: give --peer or allow public peers".into());
     }
     let node = {
         let _guard = runtime.enter();
-        let policy = if o.public {
+        let policy = if o.public && !local_standalone {
             DialPolicy::Public
         } else {
             DialPolicy::Loopback
         };
         // Gossip needs the public profile: listening, go-quai's validators
         // and relay; publishing turns on when requested or when mining/Stratum runs.
-        let mut config = if o.gossip && o.public {
+        let mut config = if o.gossip && o.public && !local_standalone {
             NetConfig::public(0)
         } else {
             NetConfig::read_only(policy)
@@ -386,6 +393,9 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
     };
     let mut processor = Processor::open(chain.clone(), settings, None, started)?;
     processor.set_stop_flag(stop.clone());
+    if local_standalone {
+        processor.bootstrap_local_devnet(&o.dev_fund, log)?;
+    }
     sync_gossip_heads(&mut processor, &node);
     let start = processor.start();
     let heads = processor.heads().map(|h| h.unwrap_or_default());
@@ -767,44 +777,90 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
     } else {
         None
     };
-    let mut source = PeerSource::start(
-        runtime.handle(),
-        node.clone(),
-        peers::Options {
-            start,
-            heads,
-            genesis: chain.genesis_hash(),
-            to: o.to,
-            margin: o.margin,
-            max_peers: o.max_peers,
-            inflight: 3,
-            peers: peer_addrs,
-            public: o.public,
-            // Only a run that follows the head through gossip hands off;
-            // a run with --to fetches by number up to it.
-            handoff: o.gossip && o.public && o.to.is_none(),
-        },
-        *log,
-    )?;
-    metrics.set_peers(source.status());
-    if let Some(listen) = &o.metrics_listen {
-        let listener = runtime
-            .block_on(tokio::net::TcpListener::bind(listen))
-            .map_err(|e| format!("metrics listen {listen}: {e}"))?;
+    let mut result = if local_standalone {
+        let coinbase = o.miner.coinbase.unwrap_or_else(|| {
+            let mut c = [0u8; 20];
+            c[0] = chain.spec().address_prefix();
+            c[19] = 1;
+            c
+        });
         log.info(&format!(
-            "metrics: Prometheus text on http://{}/metrics",
-            listener.local_addr().map_err(|e| e.to_string())?
+            "local devnet: ready at head #{} (QIP-A PQ precompiles active)",
+            processor.heads()[2].map_or(0, |(_, n)| n)
         ));
-        runtime.spawn(metrics::serve(listener, metrics.clone(), shutdown()));
-    }
-    runtime.spawn(metrics::sample(metrics.clone(), stop.clone()));
-    // Validate on this thread until the source ends, a check fails or a
-    // signal arrives.
-    let mut result = processor.run(&mut source, log);
-    drop(source);
+        let mut loop_res: Result<(), String> = Ok(());
+        while !stop.load(Ordering::Relaxed) {
+            if let Some((view, _)) = &live_view {
+                let mut pending_txs = Vec::new();
+                if let Some(content) = quai_rpc::view::ChainView::pool_content(view.as_ref(), None)
+                {
+                    for (_addr, list) in content.pending {
+                        for ptx in list {
+                            pending_txs.push(ptx.tx);
+                        }
+                    }
+                }
+                if !pending_txs.is_empty() {
+                    match processor.seal_local_block(&pending_txs, coinbase, log) {
+                        Ok(Some(_)) => {
+                            if let Some(m) = &miner {
+                                m.notify_new_head();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            log.warn(&format!("local devnet seal error: {e}"));
+                            loop_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        loop_res
+    } else {
+        let mut source = PeerSource::start(
+            runtime.handle(),
+            node.clone(),
+            peers::Options {
+                start,
+                heads,
+                genesis: chain.genesis_hash(),
+                to: o.to,
+                margin: o.margin,
+                max_peers: o.max_peers,
+                inflight: 3,
+                peers: peer_addrs,
+                public: o.public,
+                // Only a run that follows the head through gossip hands off;
+                // a run with --to fetches by number up to it.
+                handoff: o.gossip && o.public && o.to.is_none(),
+            },
+            *log,
+        )?;
+        metrics.set_peers(source.status());
+        if let Some(listen) = &o.metrics_listen {
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind(listen))
+                .map_err(|e| format!("metrics listen {listen}: {e}"))?;
+            log.info(&format!(
+                "metrics: Prometheus text on http://{}/metrics",
+                listener.local_addr().map_err(|e| e.to_string())?
+            ));
+            runtime.spawn(metrics::serve(listener, metrics.clone(), shutdown()));
+        }
+        runtime.spawn(metrics::sample(metrics.clone(), stop.clone()));
+        // Validate on this thread until the source ends, a check fails or a
+        // signal arrives.
+        let r = processor.run(&mut source, log);
+        drop(source);
+        r
+    };
     sync_gossip_heads(&mut processor, &node);
     // At the peers' head: follow it through gossip.
-    if result.is_ok()
+    if !local_standalone
+        && result.is_ok()
         && o.gossip
         && o.public
         && processor.summary().end == End::Complete

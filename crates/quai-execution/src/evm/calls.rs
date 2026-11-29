@@ -79,7 +79,7 @@ pub(crate) fn invoke(
     if kind == Kind::Call && target == crate::lockup::contract(parent.location) {
         return super::lockup::invoke(s, parent, input, gas);
     }
-    let precompile = super::precompile::translate(target, parent.location);
+    let precompile = super::precompile::translate_with_pq(target, parent.location, s.pq_precompiles);
     let target = precompile.map(|(_, a)| a).unwrap_or(target);
     if !local(&target, parent.location) {
         // EVM.CallCode, DelegateCall and StaticCall (core/vm/evm.go:377,
@@ -146,7 +146,7 @@ pub(crate) fn invoke(
         .as_deref()
         .map_or(&[][..], |a| a.code.as_slice());
     let mut outcome = if let Some((id, _)) = precompile {
-        match super::precompile::run(id, input, gas)? {
+        match super::precompile::run_id(id, input, gas)? {
             Ok((output, left)) => {
                 let mut out = result(s, left, None);
                 out.output = output;
@@ -178,6 +178,9 @@ pub struct Environment {
     pub transaction_hash: Option<quai_primitives::Hash>,
     pub eligible_slices: Option<quai_primitives::Hash>,
     pub delete_empty: bool,
+    /// Enable QIP-A post-quantum precompiles (`0x0100..=0x0102`).
+    /// Always `false` on `colosseum` mainnet; enabled via `--network local` / PQ fork.
+    pub pq_precompiles: bool,
 }
 pub fn execute_call(
     world: &mut World,
@@ -230,6 +233,7 @@ fn call_with_env(
     };
     state.allow_calls = true;
     state.delete_empty = environment.delete_empty;
+    state.pq_precompiles = environment.pq_precompiles || cfg!(feature = "pq-precompiles");
     state.prime_number = environment.prime_number;
     state.block_hashes = environment.block_hashes.clone();
     state.transaction_hash = environment.transaction_hash;
@@ -239,7 +243,10 @@ fn call_with_env(
     // the transaction's list.
     state
         .addresses
-        .extend(super::precompile::active(context.location));
+        .extend(super::precompile::active_with_pq(
+            context.location,
+            state.pq_precompiles,
+        ));
     state.addresses.insert(context.caller);
     state.addresses.insert(context.address);
     for a in access {
@@ -546,6 +553,7 @@ fn creation_with_env(
     };
     state.allow_calls = true;
     state.delete_empty = environment.delete_empty;
+    state.pq_precompiles = environment.pq_precompiles || cfg!(feature = "pq-precompiles");
     state.prime_number = environment.prime_number;
     state.block_hashes = environment.block_hashes.clone();
     state.transaction_hash = environment.transaction_hash;
@@ -558,7 +566,10 @@ fn creation_with_env(
     // zone's zero address to itself, so the sender is also the recipient.
     state
         .addresses
-        .extend(super::precompile::active(context.location));
+        .extend(super::precompile::active_with_pq(
+            context.location,
+            state.pq_precompiles,
+        ));
     state.addresses.insert(context.caller);
     for a in access {
         state.addresses.insert(a.address);

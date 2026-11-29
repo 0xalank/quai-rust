@@ -1,4 +1,5 @@
 //! Fixed synthetic account/storage parent, journal updates and durable commit.
+#![allow(unsafe_code)]
 use quai_execution::{
     evm::{
         journal::Journal,

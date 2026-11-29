@@ -102,6 +102,10 @@ pub enum Applied {
 pub fn precompiles(location: [u8; 2]) -> Vec<Address> {
     super::precompile::active(location)
 }
+/// Active precompiles including QIP-A PQ precompiles when `pq_active` is true.
+pub fn precompiles_with_pq(location: [u8; 2], pq_active: bool) -> Vec<Address> {
+    super::precompile::active_with_pq(location, pq_active)
+}
 
 /// EIP-55 hex, as `common.Address.Hex` and `%v` print an address.
 pub fn checksum(a: &Address) -> String {
@@ -340,12 +344,15 @@ fn run(
     state.cancel = cancel;
     state.allow_calls = true;
     state.delete_empty = environment.delete_empty;
+    state.pq_precompiles = environment.pq_precompiles || cfg!(feature = "pq-precompiles");
     state.prime_number = environment.prime_number;
     state.block_hashes = environment.block_hashes.clone();
     state.transaction_hash = environment.transaction_hash;
     state.eligible_slices = environment.eligible_slices;
     state.access_list = message.access_list.clone();
-    state.addresses.extend(precompiles(block.location));
+    state
+        .addresses
+        .extend(precompiles_with_pq(block.location, state.pq_precompiles));
     state.addresses.insert(from);
     state.addresses.extend(message.to);
     for a in &message.access_list {
@@ -425,8 +432,15 @@ fn fault_text(fault: Fault, detail: Option<&FaultDetail>, top: &Top) -> String {
         (Fault::Precompile, _) => top
             .message
             .to
-            .and_then(|to| super::precompile::translate(to, top.block.location))
-            .and_then(|(id, _)| precompile_error(id, &top.message.data))
+            .and_then(|to| {
+                super::precompile::translate_with_pq(
+                    to,
+                    top.block.location,
+                    top.environment.pq_precompiles || cfg!(feature = "pq-precompiles"),
+                )
+            })
+            .and_then(|(id, _)| u8::try_from(id).ok())
+            .and_then(|id| precompile_error(id, &top.message.data))
             .unwrap_or_else(|| plain(fault).into()),
         _ => plain(fault).into(),
     }

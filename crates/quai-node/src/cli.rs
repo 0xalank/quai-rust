@@ -448,6 +448,8 @@ struct Flags {
     stratum_api_ws_origins: Option<Vec<String>>,
     stratum_auth_token: Option<String>,
     stratum_subshares: bool,
+    // Local devnet prefund
+    dev_fund: Vec<quai_primitives::transaction::Address>,
 }
 const REPLAY_ONLY: &[&str] = &["--state", "--store", "--resume", "--no-report", "--pow-dag"];
 const RUN_ONLY: &[&str] = &[
@@ -466,6 +468,7 @@ const RUN_ONLY: &[&str] = &[
     "--index-address-utxos",
     "--prune-blocks",
     "--p2p-relay-service",
+    "--dev-fund",
 ];
 const RUN_AND_LIGHT: &[&str] = &[
     "--rpc-listen",
@@ -580,6 +583,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 | "--stratum-pool-tag"
                 | "--stratum-api-ws-origins"
                 | "--stratum-auth-token"
+                | "--dev-fund"
         );
         let value = if takes_value {
             match inline {
@@ -740,6 +744,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--stratum-api-ws-origins" => f.stratum_api_ws_origins = Some(parse_csv(&v)),
             "--stratum-auth-token" => f.stratum_auth_token = Some(v),
             "--stratum-subshares" => f.stratum_subshares = true,
+            "--dev-fund" => f.dev_fund.push(parse_address("--dev-fund", &v)?),
             "--checkpoint-every" | "--commit-every" => {
                 let n: u64 = number(&flag, &v)?;
                 if n == 0 {
@@ -1062,7 +1067,11 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 builder_rpc,
                 stratum,
                 txpool: txpool.clone(),
+                dev_fund: f.dev_fund,
             };
+            if !o.dev_fund.is_empty() && o.network != "local" {
+                return Err("--dev-fund is only permitted with --network local".into());
+            }
             if !o.store && o.rpc_listen.is_some() {
                 return Err(
                     "--no-store needs --rpc-listen off: the RPC serves the block store".into(),

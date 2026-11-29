@@ -1159,6 +1159,12 @@ impl LightView {
             eligible_slices: Some(hash_opt(&block.object.header().wire().etx_eligible_slices)),
             block_hashes,
             delete_empty: true,
+            pq_precompiles: self
+                .store
+                .chain()
+                .spec()
+                .forks
+                .pq_precompiles_active(block.number),
             ..Default::default()
         }
     }

@@ -353,7 +353,7 @@ fn load<R: ReadNodes + ?Sized>(link: &Link, reader: &R, depth: usize) -> Result<
                 return Err(Error::Invalid("hashed short child"));
             }
             let Link::Node(n) = decode(&raw, depth)? else {
-                unreachable!()
+                return Err(Error::Invalid("decoded hashed child is not a node"));
             };
             let _ = n.hash.set(*h);
             Ok(n)

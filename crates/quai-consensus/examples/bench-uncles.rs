@@ -1,4 +1,5 @@
 //! Fixed warm-work hierarchy execution and durable commit workload.
+#![allow(unsafe_code)]
 use quai_consensus::{
     economics,
     history::{History, Record},

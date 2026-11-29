@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+import {QuantumAlgorithmRegistry} from "./QuantumAlgorithmRegistry.sol";
+
+/// @title SSTORE2
+/// @notice Minimal SSTORE2 bytecode data store: prefixes raw bytes with STOP (0x00)
+///         so the pointer contract can never execute arbitrary bytecode, and reads
+///         via EXTCODECOPY (~0.09 gas/byte vs 65.6 gas/byte for cold SLOAD).
+library SSTORE2 {
+    error PayloadEmpty();
+    error PayloadTooLarge(uint256 len);
+    error DeployFailed();
+    error InvalidPointer();
+
+    /// @dev 24,576 - 1 byte STOP prefix = 24,575 max payload bytes (EIP-170 safe pre-fork).
+    uint256 internal constant MAX_DATA_SIZE = 24_575;
+
+    function write(bytes memory data) internal returns (address pointer) {
+        if (data.length == 0) revert PayloadEmpty();
+        if (data.length > MAX_DATA_SIZE) revert PayloadTooLarge(data.length);
+
+        bytes memory runtime = abi.encodePacked(hex"00", data);
+        uint256 len = runtime.length;
+        // Minimal creation code (10 bytes):
+        //   PUSH2 len | DUP1 | PUSH1 0x0a | RETURNDATASIZE (0) | CODECOPY | RETURNDATASIZE (0) | RETURN
+        bytes memory initCode = abi.encodePacked(
+            hex"61", uint16(len),
+            hex"80",
+            hex"600a",
+            hex"3d",
+            hex"39",
+            hex"3d",
+            hex"f3",
+            runtime
+        );
+        assembly ("memory-safe") {
+            pointer := create(0, add(initCode, 32), mload(initCode))
+        }
+        if (pointer == address(0)) revert DeployFailed();
+    }
+
+    function read(address pointer) internal view returns (bytes memory data) {
+        uint256 codeSize;
+        assembly ("memory-safe") {
+            codeSize := extcodesize(pointer)
+        }
+        if (codeSize <= 1) revert InvalidPointer();
+        uint256 size = codeSize - 1;
+        assembly ("memory-safe") {
+            data := mload(0x40)
+            mstore(0x40, add(data, and(add(add(size, 0x20), 0x1f), not(0x1f))))
+            mstore(data, size)
+            extcodecopy(pointer, add(data, 0x20), 1, size)
+        }
+    }
+}
+
+/// @title HybridQuantumVault
+/// @notice Hardened post-quantum smart account & treasury vault for Quai EVM (QIP-A).
+///         Combines:
+///           1. SSTORE2 runtime-bytecode public key storage (or 32-byte hash-only calldata mode)
+///           2. Full 32-byte Keccak-256 public key commitment (128-bit PQ preimage security)
+///           3. Hybrid ECDSA (low-S enforced) + NIST FIPS 204 ML-DSA authorization
+///           4. Stateless NIST FIPS 205 SLH-DSA-128s cold guardian with 3-day timelock + owner veto
+///           5. Strict CEI ordering and storage reentrancy lock
+contract HybridQuantumVault {
+    /// @dev Half of secp256k1 curve order N/2 (EIP-2 low-S malleability bound).
+    uint256 private constant SECP256K1_HALF_ORDER =
+        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+
+    /// @dev Minimum recovery timelock enforced whenever a cold guardian is configured.
+    uint64 public constant MIN_RECOVERY_DELAY = 3 days;
+
+    bytes32 private constant EXEC_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_EXEC_V1");
+    bytes32 private constant ROTATE_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_ROTATE_V1");
+    bytes32 private constant CANCEL_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_CANCEL_V1");
+    bytes32 private constant GUARDIAN_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_GUARDIAN_V1");
+
+    enum KeyStorageMode {
+        CalldataHashOnly,
+        SSTORE2Code
+    }
+
+    struct PendingRecovery {
+        uint8 newAlgId;
+        bool active;
+        uint64 unlockTime;
+        bytes32 newPqPubKeyHash;
+        address newEcOwner;
+        bool newHybridMode;
+    }
+
+    QuantumAlgorithmRegistry public immutable registry;
+
+    address public ecOwner;
+    uint8   public pqAlgId;
+    bytes32 public pqPubKeyHash;
+    address public sstore2PubKeyPtr;
+    bool    public hybridMode;
+
+    /// @notice 32-byte SLH-DSA-SHAKE-128s public key (fits in 1 storage slot; hash-only cold backup).
+    bytes32 public slhGuardianPubKey;
+    uint64  public recoveryDelay;
+    PendingRecovery public pendingRecovery;
+
+    uint256 public nonce;
+    uint256 private _lock = 1;
+
+    error ReentrantCall();
+    error InvalidRegistry();
+    error InvalidOwner();
+    error InvalidAlgorithm(uint8 algId);
+    error InvalidPubKeyLength(uint256 got, uint256 expected);
+    error RecoveryDelayTooShort(uint64 got, uint64 minRequired);
+    error BadPubKeyHash();
+    error NoSSTORE2Pointer();
+    error InvalidECDSASignature();
+    error InvalidPQSignature();
+    error CallFailed(bytes revertData);
+    error NoGuardianConfigured();
+    error RecoveryNotPending();
+    error RecoveryTimelocked(uint64 nowTs, uint64 unlockTs);
+    error ZeroTarget();
+
+    event Executed(
+        address indexed to,
+        uint256 value,
+        uint256 indexed nonce,
+        uint8 algId,
+        bool hybrid
+    );
+    event KeysRotated(
+        address indexed newEcOwner,
+        uint8 indexed newAlgId,
+        bytes32 newPqPubKeyHash,
+        address newSstore2Ptr,
+        bool newHybridMode
+    );
+    event RecoveryInitiated(
+        uint8 indexed newAlgId,
+        bytes32 newPqPubKeyHash,
+        address newEcOwner,
+        bool newHybridMode,
+        uint64 unlockTime
+    );
+    event RecoveryCancelled(uint256 indexed nonce);
+    event RecoveryFinalized(
+        uint8 indexed newAlgId,
+        bytes32 newPqPubKeyHash,
+        address newEcOwner,
+        address newSstore2Ptr,
+        bool newHybridMode
+    );
+
+    modifier nonReentrant() {
+        if (_lock != 1) revert ReentrantCall();
+        _lock = 2;
+        _;
+        _lock = 1;
+    }
+
+    constructor(
+        QuantumAlgorithmRegistry _registry,
+        address _ecOwner,
+        uint8 _pqAlgId,
+        bytes memory _pqPubKey,
+        KeyStorageMode _mode,
+        bool _hybridMode,
+        bytes32 _slhGuardianPubKey,
+        uint64 _recoveryDelay
+    ) payable {
+        if (address(_registry) == address(0)) revert InvalidRegistry();
+        if (_hybridMode && _ecOwner == address(0)) revert InvalidOwner();
+
+        QuantumAlgorithmRegistry.AlgConfig memory cfg = _registry.getAlgorithm(_pqAlgId);
+        if (!cfg.active) revert InvalidAlgorithm(_pqAlgId);
+        if (_pqPubKey.length != cfg.pubkeyBytes) {
+            revert InvalidPubKeyLength(_pqPubKey.length, cfg.pubkeyBytes);
+        }
+        if (_slhGuardianPubKey != bytes32(0) && _recoveryDelay < MIN_RECOVERY_DELAY) {
+            revert RecoveryDelayTooShort(_recoveryDelay, MIN_RECOVERY_DELAY);
+        }
+
+        registry = _registry;
+        ecOwner = _ecOwner;
+        pqAlgId = _pqAlgId;
+        pqPubKeyHash = keccak256(_pqPubKey);
+        if (_mode == KeyStorageMode.SSTORE2Code) {
+            sstore2PubKeyPtr = SSTORE2.write(_pqPubKey);
+        }
+        hybridMode = _hybridMode;
+        slhGuardianPubKey = _slhGuardianPubKey;
+        recoveryDelay = _recoveryDelay;
+    }
+
+    receive() external payable {}
+
+    /// @notice Compute the canonical execution signing digest (32 bytes).
+    function computeDigest(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        uint256 _nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(EXEC_DOMAIN, block.chainid, address(this), to, value, keccak256(data), _nonce)
+        );
+    }
+
+    /// @notice Compute the signing digest for guardian recovery initiation.
+    function computeGuardianDigest(
+        uint8 newAlgId,
+        bytes32 newPqPubKeyHash,
+        address newEcOwner,
+        bool newHybridMode,
+        uint256 _nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                GUARDIAN_DOMAIN,
+                block.chainid,
+                address(this),
+                newAlgId,
+                newPqPubKeyHash,
+                newEcOwner,
+                newHybridMode,
+                _nonce
+            )
+        );
+    }
+
+    /// @notice Compute the signing digest for cancelling a pending guardian recovery.
+    function computeCancelRecoveryDigest(uint256 _nonce) public view returns (bytes32) {
+        return keccak256(abi.encode(CANCEL_DOMAIN, block.chainid, address(this), _nonce));
+    }
+
+    /// @notice Compute the signing digest for owner-initiated key rotation.
+    function computeRotateKeysDigest(
+        address newEcOwner,
+        uint8 newAlgId,
+        bytes32 newPqPubKeyHash,
+        KeyStorageMode newMode,
+        bool newHybridMode,
+        uint256 _nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                ROTATE_DOMAIN,
+                block.chainid,
+                address(this),
+                newEcOwner,
+                newAlgId,
+                newPqPubKeyHash,
+                uint8(newMode),
+                newHybridMode,
+                _nonce
+            )
+        );
+    }
+
+    /// @notice Execute a vault transaction using SSTORE2-stored PQ public key (optimal QIP-A path).
+    function executeSSTORE2PK(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant returns (bytes memory res) {
+        if (to == address(0)) revert ZeroTarget();
+        address ptr = sstore2PubKeyPtr;
+        if (ptr == address(0)) revert NoSSTORE2Pointer();
+
+        bytes memory pk = SSTORE2.read(ptr);
+        if (keccak256(pk) != pqPubKeyHash) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeDigest(to, value, data, curNonce);
+        _verifyOwnerAuthStored(digest, pk, pqSig, v, r, s);
+
+        res = _dispatch(to, value, data);
+        emit Executed(to, value, curNonce, pqAlgId, hybridMode);
+    }
+
+    /// @notice Execute a vault transaction passing the PQ public key in calldata (hash-verified).
+    function executeCalldataPK(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        bytes calldata pqPubKey,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant returns (bytes memory res) {
+        if (to == address(0)) revert ZeroTarget();
+        if (keccak256(pqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeDigest(to, value, data, curNonce);
+        if (hybridMode) _verifyECDSA(digest, v, r, s);
+        if (!registry.verify(pqAlgId, digest, pqPubKey, pqSig)) revert InvalidPQSignature();
+
+        res = _dispatch(to, value, data);
+        emit Executed(to, value, curNonce, pqAlgId, hybridMode);
+    }
+
+    /// @notice Owner-authorized key/algorithm rotation (immediate, no 3-day timelock).
+    function rotateOwnerKeys(
+        address newEcOwner,
+        uint8 newAlgId,
+        bytes calldata newPqPubKey,
+        KeyStorageMode newMode,
+        bool newHybridMode,
+        bytes calldata currentPqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        if (newHybridMode && newEcOwner == address(0)) revert InvalidOwner();
+        QuantumAlgorithmRegistry.AlgConfig memory cfg = registry.getAlgorithm(newAlgId);
+        if (!cfg.active) revert InvalidAlgorithm(newAlgId);
+        if (newPqPubKey.length != cfg.pubkeyBytes) {
+            revert InvalidPubKeyLength(newPqPubKey.length, cfg.pubkeyBytes);
+        }
+
+        address ptr = sstore2PubKeyPtr;
+        if (ptr == address(0)) revert NoSSTORE2Pointer();
+        bytes memory currentPk = SSTORE2.read(ptr);
+        if (keccak256(currentPk) != pqPubKeyHash) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 newHash = keccak256(newPqPubKey);
+        bytes32 digest = computeRotateKeysDigest(
+            newEcOwner, newAlgId, newHash, newMode, newHybridMode, curNonce
+        );
+        _verifyOwnerAuthStored(digest, currentPk, currentPqSig, v, r, s);
+
+        ecOwner = newEcOwner;
+        pqAlgId = newAlgId;
+        pqPubKeyHash = newHash;
+        hybridMode = newHybridMode;
+        if (newMode == KeyStorageMode.SSTORE2Code) {
+            sstore2PubKeyPtr = SSTORE2.write(newPqPubKey);
+        } else {
+            sstore2PubKeyPtr = address(0);
+        }
+        delete pendingRecovery;
+        emit KeysRotated(newEcOwner, newAlgId, newHash, sstore2PubKeyPtr, newHybridMode);
+    }
+
+    /// @notice Initiate emergency key rotation using the stateless SLH-DSA-128s cold guardian.
+    ///         Enforces the 3-day timelock before finalization so an active owner can veto.
+    function initiateGuardianRecovery(
+        uint8 newAlgId,
+        bytes32 newPqPubKeyHash,
+        address newEcOwner,
+        bool newHybridMode,
+        bytes calldata slhSig
+    ) external nonReentrant {
+        if (slhGuardianPubKey == bytes32(0)) revert NoGuardianConfigured();
+        if (newHybridMode && newEcOwner == address(0)) revert InvalidOwner();
+        if (!registry.isAlgorithmActive(newAlgId)) revert InvalidAlgorithm(newAlgId);
+        if (newPqPubKeyHash == bytes32(0)) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeGuardianDigest(
+            newAlgId, newPqPubKeyHash, newEcOwner, newHybridMode, curNonce
+        );
+        bytes memory gpk = abi.encodePacked(slhGuardianPubKey);
+        if (!registry.verifyStored(registry.ALG_SLHDSA_128S(), digest, gpk, slhSig)) {
+            revert InvalidPQSignature();
+        }
+
+        uint64 unlockTime = uint64(block.timestamp) + recoveryDelay;
+        pendingRecovery = PendingRecovery({
+            newAlgId: newAlgId,
+            active: true,
+            unlockTime: unlockTime,
+            newPqPubKeyHash: newPqPubKeyHash,
+            newEcOwner: newEcOwner,
+            newHybridMode: newHybridMode
+        });
+        emit RecoveryInitiated(newAlgId, newPqPubKeyHash, newEcOwner, newHybridMode, unlockTime);
+    }
+
+    /// @notice Cancel a pending guardian recovery during the 3-day timelock using owner auth.
+    function cancelGuardianRecovery(
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        if (!pendingRecovery.active) revert RecoveryNotPending();
+        address ptr = sstore2PubKeyPtr;
+        if (ptr == address(0)) revert NoSSTORE2Pointer();
+
+        bytes memory pk = SSTORE2.read(ptr);
+        if (keccak256(pk) != pqPubKeyHash) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeCancelRecoveryDigest(curNonce);
+        _verifyOwnerAuthStored(digest, pk, pqSig, v, r, s);
+
+        delete pendingRecovery;
+        emit RecoveryCancelled(curNonce);
+    }
+
+    /// @notice Finalize a timelocked guardian recovery after `recoveryDelay` has elapsed.
+    ///         If `newStoredPubKey` is provided, writes it into a fresh SSTORE2 pointer;
+    ///         if empty, switches the vault to CalldataHashOnly mode.
+    function finalizeGuardianRecovery(bytes calldata newStoredPubKey) external nonReentrant {
+        PendingRecovery memory pr = pendingRecovery;
+        if (!pr.active) revert RecoveryNotPending();
+        if (uint64(block.timestamp) < pr.unlockTime) {
+            revert RecoveryTimelocked(uint64(block.timestamp), pr.unlockTime);
+        }
+
+        delete pendingRecovery;
+
+        pqAlgId = pr.newAlgId;
+        pqPubKeyHash = pr.newPqPubKeyHash;
+        ecOwner = pr.newEcOwner;
+        hybridMode = pr.newHybridMode;
+
+        if (newStoredPubKey.length > 0) {
+            QuantumAlgorithmRegistry.AlgConfig memory cfg = registry.getAlgorithm(pr.newAlgId);
+            if (!cfg.active) revert InvalidAlgorithm(pr.newAlgId);
+            if (newStoredPubKey.length != cfg.pubkeyBytes) {
+                revert InvalidPubKeyLength(newStoredPubKey.length, cfg.pubkeyBytes);
+            }
+            if (keccak256(newStoredPubKey) != pr.newPqPubKeyHash) revert BadPubKeyHash();
+            sstore2PubKeyPtr = SSTORE2.write(newStoredPubKey);
+        } else {
+            sstore2PubKeyPtr = address(0);
+        }
+
+        emit RecoveryFinalized(pqAlgId, pqPubKeyHash, ecOwner, sstore2PubKeyPtr, hybridMode);
+    }
+
+    function _verifyOwnerAuthStored(
+        bytes32 digest,
+        bytes memory pk,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal view {
+        if (hybridMode) _verifyECDSA(digest, v, r, s);
+        if (!registry.verifyStored(pqAlgId, digest, pk, pqSig)) revert InvalidPQSignature();
+    }
+
+    function _verifyECDSA(bytes32 digest, uint8 v, bytes32 r, bytes32 s) internal view {
+        if (v != 27 && v != 28) revert InvalidECDSASignature();
+        if (uint256(s) == 0 || uint256(s) > SECP256K1_HALF_ORDER) revert InvalidECDSASignature();
+        address recovered = ecrecover(digest, v, r, s);
+        if (recovered == address(0) || recovered != ecOwner) revert InvalidECDSASignature();
+    }
+
+    function _dispatch(address to, uint256 value, bytes calldata data)
+        internal
+        returns (bytes memory res)
+    {
+        bool ok;
+        (ok, res) = to.call{value: value}(data);
+        if (!ok) revert CallFailed(res);
+    }
+}

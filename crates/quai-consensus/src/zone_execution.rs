@@ -45,6 +45,7 @@ pub struct Profile {
     location: [u8; 2],
     genesis: BTreeSet<Hash>,
     official_allocations: bool,
+    pq_precompiles_fork: u64,
 }
 impl Profile {
     /// Chain ID, slice location, trusted genesis set and the allocation policy
@@ -63,7 +64,17 @@ impl Profile {
             location,
             genesis,
             official_allocations,
+            pq_precompiles_fork: u64::MAX,
         })
+    }
+    /// Set the zone height at which QIP-A PQ precompiles activate (`u64::MAX` disables).
+    pub fn with_pq_precompiles_fork(mut self, fork_height: u64) -> Self {
+        self.pq_precompiles_fork = fork_height;
+        self
+    }
+    /// True when QIP-A PQ precompiles are active at `zone_height`.
+    pub const fn pq_precompiles_active(&self, zone_height: u64) -> bool {
+        self.pq_precompiles_fork != u64::MAX && zone_height >= self.pq_precompiles_fork
     }
     pub fn official(
         chain_id: Uint,
@@ -90,6 +101,7 @@ impl Profile {
             location: p.location,
             genesis: BTreeSet::from([p.genesis[2].id()]),
             official_allocations: false,
+            pq_precompiles_fork: u64::MAX,
         })
     }
 }
@@ -308,6 +320,7 @@ fn inner<const OFFICIAL_ALLOCATIONS: bool, F: FnMut(&Header) -> Result<Hash, Err
                 eligible_slices: Some(eligible),
                 block_hashes,
                 delete_empty: true,
+                pq_precompiles: profile.pq_precompiles_active(block.numbers[2]),
                 ..Default::default()
             },
             gas_remaining: gas_limit,
@@ -920,6 +933,7 @@ fn build_block_inner<const OFFICIAL_ALLOCATIONS: bool, F: FnMut(&Header) -> Resu
                 eligible_slices: Some(eligible),
                 block_hashes,
                 delete_empty: true,
+                pq_precompiles: profile.pq_precompiles_active(draft.numbers[2]),
                 ..Default::default()
             },
             gas_remaining: gas_limit,

@@ -1,4 +1,5 @@
 //! Fixed native admission history, then a fresh writer reopen on a warm filesystem.
+#![allow(unsafe_code)]
 use quai_consensus::private_canonical::{BlockBundle, PrivateCanonical};
 use quai_primitives::{decode_hex, encode_hex};
 use serde_json::{json, Value};

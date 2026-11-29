@@ -233,7 +233,7 @@ fn call_with_env(
     };
     state.allow_calls = true;
     state.delete_empty = environment.delete_empty;
-    state.pq_precompiles = environment.pq_precompiles || cfg!(feature = "pq-precompiles");
+    state.pq_precompiles = environment.pq_precompiles;
     state.prime_number = environment.prime_number;
     state.block_hashes = environment.block_hashes.clone();
     state.transaction_hash = environment.transaction_hash;
@@ -553,7 +553,7 @@ fn creation_with_env(
     };
     state.allow_calls = true;
     state.delete_empty = environment.delete_empty;
-    state.pq_precompiles = environment.pq_precompiles || cfg!(feature = "pq-precompiles");
+    state.pq_precompiles = environment.pq_precompiles;
     state.prime_number = environment.prime_number;
     state.block_hashes = environment.block_hashes.clone();
     state.transaction_hash = environment.transaction_hash;

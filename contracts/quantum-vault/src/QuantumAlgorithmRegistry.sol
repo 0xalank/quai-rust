@@ -5,12 +5,14 @@ pragma solidity ^0.8.26;
 /// @notice EIP-7932-style post-quantum signature algorithm registry for Quai EVM (QIP-A).
 ///         Maps standardized algorithm IDs to native QIP-A precompile addresses so
 ///         Quantum Vaults and smart accounts gain crypto-agility without redeployment.
-/// @dev    At QIP-A activation, NIST-finalized stateless schemes are enabled:
-///           - ALG_MLDSA_44    (1) -> 0x0100 (1,312 B pk, 2,420 B sig, 12,000 gas)
-///           - ALG_MLDSA_65    (2) -> 0x0101 (1,952 B pk, 3,309 B sig, 18,000 gas)
-///           - ALG_SLHDSA_128S (3) -> 0x0102 (   32 B pk, 7,856 B sig, 85,000 gas)
-///         Future NIST Round 3 / QIP-B+ slots (FN-DSA-512, MAYO-2, SQIsign-L1) are
-///         reserved and inactive until a governance/protocol upgrade activates them.
+/// @dev    Custody trust model:
+///           - Core QIP-A precompile bindings (1..=3) are written once in the constructor
+///             and are PERMANENTLY IMMUTABLE.
+///           - Governance is strictly append-only (`registerAlgorithm`): it may register
+///             new future algorithm IDs (4+) once their L1 precompile activates, and may
+///             renounce governance (`transferGovernance(address(0))`), but can NEVER
+///             overwrite, redirect, or disable any already-registered verifier (neither
+///             owner spending verifiers nor the SLH-DSA-128s cold guardian verifier).
 contract QuantumAlgorithmRegistry {
     uint8 public constant ALG_MLDSA_44    = 1; // NIST FIPS 204 Level 2
     uint8 public constant ALG_MLDSA_65    = 2; // NIST FIPS 204 Level 3
@@ -28,16 +30,16 @@ contract QuantumAlgorithmRegistry {
 
     error Unauthorized();
     error InvalidConfig();
+    error AlgorithmAlreadyRegistered(uint8 algId);
     error InactiveAlgorithm(uint8 algId);
     error InvalidPubKeyLength(uint256 got, uint256 expected);
     error InvalidSigLength(uint256 got, uint256 expected);
 
-    event AlgorithmConfigured(
+    event AlgorithmRegistered(
         uint8 indexed algId,
         address indexed precompile,
         uint16 pubkeyBytes,
-        uint16 sigBytes,
-        bool active
+        uint16 sigBytes
     );
     event GovernanceTransferred(address indexed previousGovernance, address indexed newGovernance);
 
@@ -51,30 +53,29 @@ contract QuantumAlgorithmRegistry {
 
     constructor() {
         governance = msg.sender;
-        _setAlgorithm(ALG_MLDSA_44,    address(0x0100), 1312, 2420, true);
-        _setAlgorithm(ALG_MLDSA_65,    address(0x0101), 1952, 3309, true);
-        _setAlgorithm(ALG_SLHDSA_128S, address(0x0102),   32, 7856, true);
-        // Reserved slots: inactive by default until future QIP activation.
-        _setAlgorithm(ALG_FNDSA_512,   address(0x0103),  897,  666, false);
-        _setAlgorithm(ALG_MAYO_2,      address(0x0104), 4368,  216, false);
-        _setAlgorithm(ALG_SQISIGN_L1,  address(0x0105),   83,  200, false);
+        _registerAlgorithm(ALG_MLDSA_44,    address(0x0100), 1312, 2420);
+        _registerAlgorithm(ALG_MLDSA_65,    address(0x0101), 1952, 3309);
+        _registerAlgorithm(ALG_SLHDSA_128S, address(0x0102),   32, 7856);
     }
 
-    /// @notice Configure or toggle a PQ verification precompile slot (governance-gated).
-    function setAlgorithm(
+    /// @notice Append-only registration of a NEW future PQ verification precompile slot.
+    ///         Reverts if `algId` is already registered; existing verifiers are immutable.
+    function registerAlgorithm(
         uint8 algId,
         address precompile,
         uint16 pubkeyBytes,
-        uint16 sigBytes,
-        bool active
+        uint16 sigBytes
     ) external onlyGovernance {
         if (algId == 0 || precompile == address(0) || pubkeyBytes == 0 || sigBytes == 0) {
             revert InvalidConfig();
         }
-        _setAlgorithm(algId, precompile, pubkeyBytes, sigBytes, active);
+        if (algorithms[algId].precompile != address(0)) {
+            revert AlgorithmAlreadyRegistered(algId);
+        }
+        _registerAlgorithm(algId, precompile, pubkeyBytes, sigBytes);
     }
 
-    /// @notice Transfer governance authority (or renounce by setting to address(0) once immutable).
+    /// @notice Transfer governance authority (or permanently renounce by setting to address(0)).
     function transferGovernance(address newGovernance) external onlyGovernance {
         emit GovernanceTransferred(governance, newGovernance);
         governance = newGovernance;
@@ -121,15 +122,14 @@ contract QuantumAlgorithmRegistry {
         return _staticcallPrecompile(cfg.precompile, payload);
     }
 
-    function _setAlgorithm(
+    function _registerAlgorithm(
         uint8 algId,
         address precompile,
         uint16 pubkeyBytes,
-        uint16 sigBytes,
-        bool active
+        uint16 sigBytes
     ) internal {
-        algorithms[algId] = AlgConfig(precompile, pubkeyBytes, sigBytes, active);
-        emit AlgorithmConfigured(algId, precompile, pubkeyBytes, sigBytes, active);
+        algorithms[algId] = AlgConfig(precompile, pubkeyBytes, sigBytes, true);
+        emit AlgorithmRegistered(algId, precompile, pubkeyBytes, sigBytes);
     }
 
     function _staticcallPrecompile(address precompile, bytes memory payload)

@@ -313,4 +313,86 @@ contract HybridQuantumVaultTest {
         );
         require(vault.pqAlgId() == 2 && vault.pqPubKeyHash() == newHash, "rotation failed");
     }
+
+    function test_RegistryIsAppendOnlyAndImmutableForExistingVerifiers() public {
+        // Governance MUST NOT be able to replace ML-DSA-44, ML-DSA-65, or SLH-DSA-128s guardian verifiers
+        vm.expectRevert(
+            abi.encodeWithSelector(QuantumAlgorithmRegistry.AlgorithmAlreadyRegistered.selector, uint8(1))
+        );
+        registry.registerAlgorithm(1, address(0xDEAD), 1312, 2420);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(QuantumAlgorithmRegistry.AlgorithmAlreadyRegistered.selector, uint8(3))
+        );
+        registry.registerAlgorithm(3, address(0xDEAD), 32, 7856);
+
+        // Governance CAN append a brand-new future slot once, and then it becomes immutable too
+        registry.registerAlgorithm(4, address(0x0103), 897, 666);
+        require(registry.isAlgorithmActive(4), "newly registered slot must be active");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(QuantumAlgorithmRegistry.AlgorithmAlreadyRegistered.selector, uint8(4))
+        );
+        registry.registerAlgorithm(4, address(0xBEEF), 897, 666);
+    }
+
+    function test_CalldataPKVaultSupportsRotationAndGuardianVeto() public {
+        bytes memory pk = _fakeBytes(1312, 1);
+        HybridQuantumVault vault = new HybridQuantumVault(
+            registry, ecOwner, 1, pk, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true, SLH_GUARDIAN_PK, 3 days
+        );
+        require(vault.sstore2PubKeyPtr() == address(0), "expected CalldataHashOnly mode");
+
+        // 1. Guardian initiates recovery; CalldataPK owner CAN cancel it
+        bytes memory newPk = _fakeBytes(1952, 2);
+        bytes32 newHash = keccak256(newPk);
+        vault.initiateGuardianRecovery(2, newHash, address(0), false, _fakeBytes(7856, 33));
+
+        bytes32 cancelDigest = vault.computeCancelRecoveryDigest(vault.nonce());
+        (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(ecPriv, cancelDigest);
+        vault.cancelGuardianRecoveryCalldataPK(pk, _fakeBytes(2420, 7), cv, cr, cs);
+
+        vm.warp(block.timestamp + 4 days);
+        vm.expectRevert(HybridQuantumVault.RecoveryNotPending.selector);
+        vault.finalizeGuardianRecovery(newPk);
+
+        // 2. CalldataPK owner CAN rotate keys and migrate into SSTORE2Code
+        bytes32 rotDigest = vault.computeRotateKeysDigest(
+            ecOwner, 2, newHash, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, vault.nonce()
+        );
+        (uint8 rv, bytes32 rr, bytes32 rs) = vm.sign(ecPriv, rotDigest);
+        vault.rotateOwnerKeysCalldataPK(
+            ecOwner, 2, newPk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, pk, _fakeBytes(2420, 9), rv, rr, rs
+        );
+        require(vault.pqAlgId() == 2 && vault.sstore2PubKeyPtr() != address(0), "CalldataPK rotation failed");
+    }
+
+    function test_PermanentClassicalAuthorityRetirement() public {
+        bytes memory pk = _fakeBytes(1312, 1);
+        HybridQuantumVault vault = new HybridQuantumVault{value: 5 ether}(
+            registry, ecOwner, 1, pk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, SLH_GUARDIAN_PK, 3 days
+        );
+
+        // 1. Permanently retire classical ECDSA authority while preserving live vault address
+        bytes32 retDigest = vault.computeRetireClassicalDigest(vault.nonce());
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(ecPriv, retDigest);
+        vault.retireClassicalAuthority(_fakeBytes(2420, 11), v, r, s);
+        require(vault.classicalRetired(), "classicalRetired latch not set");
+        require(!vault.hybridMode(), "hybridMode must be false");
+        require(vault.ecOwner() == address(0), "ecOwner must be zeroed");
+
+        // 2. Re-enabling hybrid ECDSA via rotation or guardian recovery is permanently blocked
+        bytes memory newPk = _fakeBytes(1952, 2);
+        vm.expectRevert(HybridQuantumVault.ClassicalAuthorityRetired.selector);
+        vault.rotateOwnerKeys(
+            ecOwner, 2, newPk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, _fakeBytes(2420, 12), 0, bytes32(0), bytes32(0)
+        );
+        vm.expectRevert(HybridQuantumVault.ClassicalAuthorityRetired.selector);
+        vault.initiateGuardianRecovery(2, keccak256(newPk), ecOwner, true, _fakeBytes(7856, 33));
+
+        // 3. Vault continues spending purely under PQ ML-DSA-44 with zero ECDSA signature (v=0,r=0,s=0)
+        uint256 beforeBal = recipient.received();
+        vault.executeSSTORE2PK(address(recipient), 1 ether, "", _fakeBytes(2420, 13), 0, bytes32(0), bytes32(0));
+        require(recipient.received() == beforeBal + 1 ether, "PQ-only post-retirement spend failed");
+    }
 }

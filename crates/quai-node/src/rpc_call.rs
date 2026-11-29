@@ -91,8 +91,7 @@ pub fn run_cancellable(
             to,
             &message::precompiles_with_pq(
                 block.location,
-                environment.pq_precompiles
-                    || quai_execution::evm::precompile::pq_feature_enabled(),
+                environment.pq_precompiles,
             ),
         ))
     } else {

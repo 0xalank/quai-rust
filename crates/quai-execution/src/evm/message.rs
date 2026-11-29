@@ -344,7 +344,7 @@ fn run(
     state.cancel = cancel;
     state.allow_calls = true;
     state.delete_empty = environment.delete_empty;
-    state.pq_precompiles = environment.pq_precompiles || cfg!(feature = "pq-precompiles");
+    state.pq_precompiles = environment.pq_precompiles;
     state.prime_number = environment.prime_number;
     state.block_hashes = environment.block_hashes.clone();
     state.transaction_hash = environment.transaction_hash;
@@ -436,7 +436,7 @@ fn fault_text(fault: Fault, detail: Option<&FaultDetail>, top: &Top) -> String {
                 super::precompile::translate_with_pq(
                     to,
                     top.block.location,
-                    top.environment.pq_precompiles || cfg!(feature = "pq-precompiles"),
+                    top.environment.pq_precompiles,
                 )
             })
             .and_then(|(id, _)| u8::try_from(id).ok())

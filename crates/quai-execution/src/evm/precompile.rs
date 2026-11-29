@@ -53,10 +53,6 @@ pub fn active(location: [u8; 2]) -> Vec<Address> {
     }
     out
 }
-/// True when the opt-in `pq-precompiles` Cargo feature is compiled in.
-pub const fn pq_feature_enabled() -> bool {
-    cfg!(feature = "pq-precompiles")
-}
 /// Active precompiles including fork-gated QIP-A post-quantum precompiles
 /// (`0x0100`, `0x0101`, `0x0102`) when `pq_active` is true.
 pub fn active_with_pq(location: [u8; 2], pq_active: bool) -> Vec<Address> {

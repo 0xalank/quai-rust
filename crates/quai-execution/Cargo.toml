@@ -11,9 +11,6 @@ default = ["store"]
 # Disable (`--no-default-features`) for pure-Rust stateless RISC-V zkVM guest
 # builds with zero redb and zero C-FFI dependencies.
 store = ["dep:quai-store", "quai-primitives/c-secp256k1"]
-# Opt-in build flag enabling QIP-A post-quantum EVM precompiles (0x0100..=0x0102)
-# even when Environment.pq_precompiles is not set. Off by default for 100% mainnet parity.
-pq-precompiles = []
 
 [dependencies]
 crypto-bigint = { version = "=0.5.5", default-features = false }

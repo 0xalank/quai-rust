@@ -28,8 +28,8 @@ Alongside these precompiles, QIP-A specifies a canonical smart-contract custody 
 Quai Network's Proof-of-Entropy-Minima (PoEM) merged proof-of-work consensus (`KawPoW`, `SHA-256d`, `Scrypt`, `Blake3`) is hash-only and has no continuously exposed elliptic-curve validator committees. However, user accounts on Quai EVM rely on `secp256k1` ECDSA (`ecrecover`), which is broken by Shor's algorithm on a Cryptographically Relevant Quantum Computer (CRQC):
 
 1. **Permanent Public-Key Exposure:** Any Quai EVM externally owned account (EOA) that has ever broadcast a transaction has permanently exposed its `secp256k1` public key on-chain.
-2. **151-Bit Address Truncation Ceiling:** Standard 20-byte Quai addresses reserve 9 bits for shard routing and ledger selection (`byte[0]` = `(region << 4) | zone`, `byte[1] & 0x80` = ledger bit), leaving 151 bits of hash entropy. Committing to a full **32-byte Keccak-256 hash** of the PQ public key inside a Quantum Vault restores full 128-bit post-quantum preimage and collision margins.
-3. **Crypto-Agility & Defense-in-Depth:** Requiring **Hybrid (`ECDSA + ML-DSA`)** authorization guarantees security is never weaker than classical `secp256k1` even if a lattice cryptanalytic break occurred, while a **stateless hash-only `SLH-DSA-128s` cold guardian** (32-byte public key fitting in 1 EVM storage slot) eliminates lattice monoculture risk entirely.
+2. **151-Bit Address Truncation Ceiling:** Standard 20-byte Quai addresses reserve 9 bits for shard routing and ledger selection (`byte[0]` = `(region << 4) | zone`, `byte[1] & 0x80` = ledger bit), leaving 151 bits of hash entropy. Committing to a full **32-byte Keccak-256 hash** of the PQ public key inside a Quantum Vault restores full 128-bit quantum preimage resistance (`2^128` Grover bound) and ~`2^85` generic quantum collision resistance (BHT/CNS `2^(n/3)` bound).
+3. **Crypto-Agility, Defense-in-Depth & Permanent Classical Retirement:** Requiring **Hybrid (`ECDSA + ML-DSA`)** authorization guarantees security is never weaker than classical `secp256k1` while a **stateless hash-only `SLH-DSA-128s` cold guardian** (32-byte public key fitting in 1 EVM storage slot) eliminates lattice monoculture risk. Furthermore, `HybridQuantumVault` exposes a one-way `retireClassicalAuthority()` latch (modeled on Algorand's permanent rekeying rather than revocable EIP-7702 delegation) so an existing vault preserves its live address while permanently zeroing `ecOwner` and blocking classical ECDSA from ever being re-enabled.
 4. **100% Stateless Cryptography:** Neither QIP-A nor Quai's Qi roadmap uses stateful hash signatures (such as WOTS+, XMSS, or SHRINCS), eliminating key-reuse footguns across wallets, hardware backups, and static mining payout addresses.
 5. **EVM Gas Efficiency via `SSTORE2`:** Naive Solidity storage (`bytes public`) incurs ~82,000+ cold `SLOAD` gas per spend for a 1,312-byte `ML-DSA-44` public key. Storing the public key once as `STOP`-prefixed runtime bytecode (`SSTORE2`) and loading it via `EXTCODECOPY` cuts deploy gas by ~30–50% and cuts execution gas to ~120k total L1 gas per hybrid spend (~31% cheaper than passing the public key in calldata).
 
@@ -39,11 +39,10 @@ Quai Network's Proof-of-Entropy-Minima (PoEM) merged proof-of-work consensus (`K
 
 ### 3.1 Fork Activation & Mainnet Preservation
 
-Activation is controlled by `ForkSchedule.pq_precompiles` (zone block height):
+Activation is controlled **exclusively** by the chain schedule (`ForkSchedule.pq_precompiles` in `quai-rust`, `ChainConfig.PQPrecompilesBlock` in `go-quai`, zone block height):
 
-- On `colosseum` (mainnet) and existing testnets (`garden`, `orchard`, `lighthouse`), `pq_precompiles = u64::MAX` (disabled). Before activation, calls to `0x0100..=0x0102` execute as ordinary empty accounts with zero behavioral change to historical replay, gas accounting, or access lists.
-- On `--network local` (`ForkSchedule::LOCAL_PQ`), `pq_precompiles = 0` (active from genesis).
-- In `quai-execution`, an optional Cargo build flag `--features pq-precompiles` (off by default) may also enable the precompiles for isolated experimentation.
+- On `colosseum` (mainnet) and existing testnets (`garden`, `orchard`, `lighthouse`), `pq_precompiles = u64::MAX` / `nil` (disabled). Before activation, calls to `0x0100..=0x0102` execute as ordinary empty accounts with zero behavioral change to historical replay, gas accounting, or access lists.
+- On `--network local` / private devnets, activation is configured strictly via the chain schedule (e.g., `0` or an explicit private activation height). No compile-time Cargo feature or build flag may override the chain schedule.
 
 ### 3.2 Precompile Addresses & Quai Shard Translation
 
@@ -94,10 +93,11 @@ The fixed gas constants (`12,000 / 18,000 / 85,000`) incorporate a conservative 
 
 QIP-A ships a hardened Solidity reference kit compiled with `solc 0.8.26`, `evm_version = "paris"` (compatible both pre- and post-`MaxCodeSizeForkHeight`), `optimizer_runs = 200`, `--via-ir`:
 
-1. **`QuantumAlgorithmRegistry.sol`**: Maps algorithm IDs (`1 = ML-DSA-44`, `2 = ML-DSA-65`, `3 = SLH-DSA-128s`) to QIP-A precompiles with strict byte-length enforcement and governance-controlled future slots (`4..=6` inactive by default).
+1. **`QuantumAlgorithmRegistry.sol`**: Maps core algorithm IDs (`1 = ML-DSA-44`, `2 = ML-DSA-65`, `3 = SLH-DSA-128s`) to QIP-A precompiles with strict byte-length enforcement. **Custody Trust Model**: all registered entries (including core slots `1..=3` and the `SLH-DSA-128s` guardian verifier) are **permanently immutable once registered**; governance is strictly append-only (`registerAlgorithm` for new future IDs `4+` only, plus optional permanent governance renunciation) and can never overwrite, redirect, or disable an existing verifier.
 2. **`HybridQuantumVault.sol`**:
-   - Stores PQ public keys in `STOP`-prefixed `SSTORE2` runtime bytecode (`EXTCODECOPY`), verified against the vault's immutable 32-byte `pqPubKeyHash`.
-   - Enforces EIP-2 low-S (`s <= secp256k1.N / 2`, `v in {27, 28}`) ECDSA verification + PQ signature verification over a domain-separated digest (`EXEC_DOMAIN`, `block.chainid`, `address(this)`, `to`, `value`, `keccak256(data)`, `nonce`).
+   - Stores PQ public keys in `STOP`-prefixed `SSTORE2` runtime bytecode (`EXTCODECOPY`), or supports `CalldataHashOnly` mode, always verified against the vault's 32-byte `pqPubKeyHash`.
+   - Provides full feature parity across both `SSTORE2Code` and `CalldataHashOnly` modes for spending (`executeSSTORE2PK` / `executeCalldataPK`), owner key rotation (`rotateOwnerKeys` / `rotateOwnerKeysCalldataPK`), guardian veto (`cancelGuardianRecovery` / `cancelGuardianRecoveryCalldataPK`), and one-way permanent classical authority retirement (`retireClassicalAuthority` / `retireClassicalAuthorityCalldataPK`).
+   - Enforces EIP-2 low-S (`s <= secp256k1.N / 2`, `v in {27, 28}`) ECDSA verification + PQ signature verification over a domain-separated digest (`EXEC_DOMAIN`, `block.chainid`, `address(this)`, `to`, `value`, `keccak256(data)`, `nonce`). Once `classicalRetired` is latched, `ecOwner` is zeroed and neither rotation nor guardian recovery can re-enable classical ECDSA.
    - Enforces Checks-Effects-Interactions (nonce incremented prior to external call) and a storage reentrancy lock.
    - Supports an optional 32-byte `SLH-DSA-128s` cold guardian with a mandatory minimum **3-day (`259,200 s`) timelock**, owner cancellation veto (`cancelGuardianRecovery`), and owner-authorized live key rotation (`rotateOwnerKeys`).
 3. **`VaultFactory.sol`**: Deterministic `CREATE2` deployment + counterfactual address prediction (`computeVaultAddress`) enabling off-chain Quai shard-prefix salt grinding.

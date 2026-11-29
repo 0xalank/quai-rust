@@ -4,7 +4,10 @@
 //! Replaces quantum-vulnerable `MuHash3072` (broken by Shor's algorithm over
 //! $\mathbb{F}_p^*$) behind a fork/feature gate while preserving:
 //! - **Canonical, insertion/deletion order-independent 32-byte roots**
-//! - **128-bit post-quantum collision security** (pure Keccak-256, domain-separated)
+//! - **Hash-only post-quantum security** (pure Keccak-256, domain-separated:
+//!   ~2^85 generic quantum query collision resistance per BHT/CNS 2^(n/3) and
+//!   2^128 quantum preimage resistance per Grover 2^(n/2); switching to a 384-bit
+//!   hash such as SHA3-384 raises generic quantum collision resistance to ~2^128)
 //! - **Compact stateless inclusion proofs**: `~log2(N)` 32-byte sibling hashes
 //!   (~320–640 B for 1k–1M UTXOs) verified in microseconds.
 use quai_primitives::{transaction::keccak, Hash};

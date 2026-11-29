@@ -76,6 +76,7 @@ contract HybridQuantumVault {
     bytes32 private constant ROTATE_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_ROTATE_V1");
     bytes32 private constant CANCEL_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_CANCEL_V1");
     bytes32 private constant GUARDIAN_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_GUARDIAN_V1");
+    bytes32 private constant RETIRE_CLASSICAL_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_RETIRE_CLASSICAL_V1");
 
     enum KeyStorageMode {
         CalldataHashOnly,
@@ -98,6 +99,9 @@ contract HybridQuantumVault {
     bytes32 public pqPubKeyHash;
     address public sstore2PubKeyPtr;
     bool    public hybridMode;
+    /// @notice One-way latch: once true, classical ECDSA authority is permanently retired
+    ///         and can never be re-enabled by rotation or guardian recovery.
+    bool    public classicalRetired;
 
     /// @notice 32-byte SLH-DSA-SHAKE-128s public key (fits in 1 storage slot; hash-only cold backup).
     bytes32 public slhGuardianPubKey;
@@ -122,6 +126,9 @@ contract HybridQuantumVault {
     error RecoveryNotPending();
     error RecoveryTimelocked(uint64 nowTs, uint64 unlockTs);
     error ZeroTarget();
+    error ClassicalAuthorityRetired();
+
+    event ClassicalAuthorityPermanentlyRetired(uint256 indexed nonce);
 
     event Executed(
         address indexed to,
@@ -259,6 +266,11 @@ contract HybridQuantumVault {
         );
     }
 
+    /// @notice Compute the signing digest for permanently retiring classical ECDSA authority.
+    function computeRetireClassicalDigest(uint256 _nonce) public view returns (bytes32) {
+        return keccak256(abi.encode(RETIRE_CLASSICAL_DOMAIN, block.chainid, address(this), _nonce));
+    }
+
     /// @notice Execute a vault transaction using SSTORE2-stored PQ public key (optimal QIP-A path).
     function executeSSTORE2PK(
         address to,
@@ -311,7 +323,7 @@ contract HybridQuantumVault {
         emit Executed(to, value, curNonce, pqAlgId, hybridMode);
     }
 
-    /// @notice Owner-authorized key/algorithm rotation (immediate, no 3-day timelock).
+    /// @notice Owner-authorized key/algorithm rotation (SSTORE2 key mode; immediate, no 3-day timelock).
     function rotateOwnerKeys(
         address newEcOwner,
         uint8 newAlgId,
@@ -323,38 +335,60 @@ contract HybridQuantumVault {
         bytes32 r,
         bytes32 s
     ) external nonReentrant {
-        if (newHybridMode && newEcOwner == address(0)) revert InvalidOwner();
-        QuantumAlgorithmRegistry.AlgConfig memory cfg = registry.getAlgorithm(newAlgId);
-        if (!cfg.active) revert InvalidAlgorithm(newAlgId);
-        if (newPqPubKey.length != cfg.pubkeyBytes) {
-            revert InvalidPubKeyLength(newPqPubKey.length, cfg.pubkeyBytes);
-        }
-
         address ptr = sstore2PubKeyPtr;
         if (ptr == address(0)) revert NoSSTORE2Pointer();
         bytes memory currentPk = SSTORE2.read(ptr);
         if (keccak256(currentPk) != pqPubKeyHash) revert BadPubKeyHash();
 
-        uint256 curNonce = nonce;
-        nonce = curNonce + 1;
-
-        bytes32 newHash = keccak256(newPqPubKey);
-        bytes32 digest = computeRotateKeysDigest(
-            newEcOwner, newAlgId, newHash, newMode, newHybridMode, curNonce
+        _rotateOwnerKeysInternal(
+            newEcOwner, newAlgId, newPqPubKey, newMode, newHybridMode, currentPk, currentPqSig, v, r, s
         );
-        _verifyOwnerAuthStored(digest, currentPk, currentPqSig, v, r, s);
+    }
 
-        ecOwner = newEcOwner;
-        pqAlgId = newAlgId;
-        pqPubKeyHash = newHash;
-        hybridMode = newHybridMode;
-        if (newMode == KeyStorageMode.SSTORE2Code) {
-            sstore2PubKeyPtr = SSTORE2.write(newPqPubKey);
-        } else {
-            sstore2PubKeyPtr = address(0);
-        }
-        delete pendingRecovery;
-        emit KeysRotated(newEcOwner, newAlgId, newHash, sstore2PubKeyPtr, newHybridMode);
+    /// @notice Owner-authorized key/algorithm rotation for CalldataHashOnly vaults.
+    function rotateOwnerKeysCalldataPK(
+        address newEcOwner,
+        uint8 newAlgId,
+        bytes calldata newPqPubKey,
+        KeyStorageMode newMode,
+        bool newHybridMode,
+        bytes calldata currentPqPubKey,
+        bytes calldata currentPqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        if (keccak256(currentPqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
+        _rotateOwnerKeysInternal(
+            newEcOwner, newAlgId, newPqPubKey, newMode, newHybridMode, currentPqPubKey, currentPqSig, v, r, s
+        );
+    }
+
+    /// @notice Permanently and irreversibly retire classical ECDSA authority (SSTORE2 key mode),
+    ///         preserving this vault's live address under PQ-only authorization.
+    function retireClassicalAuthority(
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        address ptr = sstore2PubKeyPtr;
+        if (ptr == address(0)) revert NoSSTORE2Pointer();
+        bytes memory pk = SSTORE2.read(ptr);
+        if (keccak256(pk) != pqPubKeyHash) revert BadPubKeyHash();
+        _retireClassicalInternal(pk, pqSig, v, r, s);
+    }
+
+    /// @notice Permanently and irreversibly retire classical ECDSA authority (CalldataHashOnly mode).
+    function retireClassicalAuthorityCalldataPK(
+        bytes calldata pqPubKey,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        if (keccak256(pqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
+        _retireClassicalInternal(pqPubKey, pqSig, v, r, s);
     }
 
     /// @notice Initiate emergency key rotation using the stateless SLH-DSA-128s cold guardian.
@@ -367,6 +401,9 @@ contract HybridQuantumVault {
         bytes calldata slhSig
     ) external nonReentrant {
         if (slhGuardianPubKey == bytes32(0)) revert NoGuardianConfigured();
+        if (classicalRetired && (newHybridMode || newEcOwner != address(0))) {
+            revert ClassicalAuthorityRetired();
+        }
         if (newHybridMode && newEcOwner == address(0)) revert InvalidOwner();
         if (!registry.isAlgorithmActive(newAlgId)) revert InvalidAlgorithm(newAlgId);
         if (newPqPubKeyHash == bytes32(0)) revert BadPubKeyHash();
@@ -394,28 +431,30 @@ contract HybridQuantumVault {
         emit RecoveryInitiated(newAlgId, newPqPubKeyHash, newEcOwner, newHybridMode, unlockTime);
     }
 
-    /// @notice Cancel a pending guardian recovery during the 3-day timelock using owner auth.
+    /// @notice Cancel a pending guardian recovery during the 3-day timelock (SSTORE2 key mode).
     function cancelGuardianRecovery(
         bytes calldata pqSig,
         uint8 v,
         bytes32 r,
         bytes32 s
     ) external nonReentrant {
-        if (!pendingRecovery.active) revert RecoveryNotPending();
         address ptr = sstore2PubKeyPtr;
         if (ptr == address(0)) revert NoSSTORE2Pointer();
-
         bytes memory pk = SSTORE2.read(ptr);
         if (keccak256(pk) != pqPubKeyHash) revert BadPubKeyHash();
+        _cancelRecoveryInternal(pk, pqSig, v, r, s);
+    }
 
-        uint256 curNonce = nonce;
-        nonce = curNonce + 1;
-
-        bytes32 digest = computeCancelRecoveryDigest(curNonce);
-        _verifyOwnerAuthStored(digest, pk, pqSig, v, r, s);
-
-        delete pendingRecovery;
-        emit RecoveryCancelled(curNonce);
+    /// @notice Cancel a pending guardian recovery during the 3-day timelock (CalldataHashOnly mode).
+    function cancelGuardianRecoveryCalldataPK(
+        bytes calldata pqPubKey,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        if (keccak256(pqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
+        _cancelRecoveryInternal(pqPubKey, pqSig, v, r, s);
     }
 
     /// @notice Finalize a timelocked guardian recovery after `recoveryDelay` has elapsed.
@@ -426,6 +465,9 @@ contract HybridQuantumVault {
         if (!pr.active) revert RecoveryNotPending();
         if (uint64(block.timestamp) < pr.unlockTime) {
             revert RecoveryTimelocked(uint64(block.timestamp), pr.unlockTime);
+        }
+        if (classicalRetired && (pr.newHybridMode || pr.newEcOwner != address(0))) {
+            revert ClassicalAuthorityRetired();
         }
 
         delete pendingRecovery;
@@ -448,6 +490,91 @@ contract HybridQuantumVault {
         }
 
         emit RecoveryFinalized(pqAlgId, pqPubKeyHash, ecOwner, sstore2PubKeyPtr, hybridMode);
+    }
+
+    function _rotateOwnerKeysInternal(
+        address newEcOwner,
+        uint8 newAlgId,
+        bytes calldata newPqPubKey,
+        KeyStorageMode newMode,
+        bool newHybridMode,
+        bytes memory currentPk,
+        bytes calldata currentPqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal {
+        if (classicalRetired && (newHybridMode || newEcOwner != address(0))) {
+            revert ClassicalAuthorityRetired();
+        }
+        if (newHybridMode && newEcOwner == address(0)) revert InvalidOwner();
+        QuantumAlgorithmRegistry.AlgConfig memory cfg = registry.getAlgorithm(newAlgId);
+        if (!cfg.active) revert InvalidAlgorithm(newAlgId);
+        if (newPqPubKey.length != cfg.pubkeyBytes) {
+            revert InvalidPubKeyLength(newPqPubKey.length, cfg.pubkeyBytes);
+        }
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 newHash = keccak256(newPqPubKey);
+        bytes32 digest = computeRotateKeysDigest(
+            newEcOwner, newAlgId, newHash, newMode, newHybridMode, curNonce
+        );
+        _verifyOwnerAuthStored(digest, currentPk, currentPqSig, v, r, s);
+
+        ecOwner = newEcOwner;
+        pqAlgId = newAlgId;
+        pqPubKeyHash = newHash;
+        hybridMode = newHybridMode;
+        if (newMode == KeyStorageMode.SSTORE2Code) {
+            sstore2PubKeyPtr = SSTORE2.write(newPqPubKey);
+        } else {
+            sstore2PubKeyPtr = address(0);
+        }
+        delete pendingRecovery;
+        emit KeysRotated(newEcOwner, newAlgId, newHash, sstore2PubKeyPtr, newHybridMode);
+    }
+
+    function _retireClassicalInternal(
+        bytes memory pk,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal {
+        if (classicalRetired) revert ClassicalAuthorityRetired();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeRetireClassicalDigest(curNonce);
+        _verifyOwnerAuthStored(digest, pk, pqSig, v, r, s);
+
+        classicalRetired = true;
+        hybridMode = false;
+        ecOwner = address(0);
+        delete pendingRecovery;
+        emit ClassicalAuthorityPermanentlyRetired(curNonce);
+    }
+
+    function _cancelRecoveryInternal(
+        bytes memory pk,
+        bytes calldata pqSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal {
+        if (!pendingRecovery.active) revert RecoveryNotPending();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeCancelRecoveryDigest(curNonce);
+        _verifyOwnerAuthStored(digest, pk, pqSig, v, r, s);
+
+        delete pendingRecovery;
+        emit RecoveryCancelled(curNonce);
     }
 
     function _verifyOwnerAuthStored(

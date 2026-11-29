@@ -34,8 +34,9 @@ use std::time::Instant;
 
 static LEANVM_SETUP_ONCE: Once = Once::new();
 
-/// Default `leanVM` code rate log (`log_inv_rate = 1`: fastest proving while
-/// maintaining ~128-bit STARK soundness).
+/// Default `leanVM` code rate log (`log_inv_rate = 1`: fastest proving in the
+/// pinned experimental `leanVM` release, which states 125-bit classical and
+/// 62-bit quantum random-oracle soundness).
 pub const DEFAULT_LOG_INV_RATE: usize = 1;
 
 /// One stateless `leanSPHINCS` transaction signature queued for block-template STARK sealing.

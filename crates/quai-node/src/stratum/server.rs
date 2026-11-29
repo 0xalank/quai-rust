@@ -1231,6 +1231,7 @@ impl StratumServer {
     async fn maintenance_loop(self: Arc<Self>) {
         let mut last_head = self.miner.view().head();
         let mut tpl_rx = self.miner.subscribe_template_updates();
+        let mut soft_rx = self.miner.subscribe_soft_template_updates();
         let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
         let mut maint_tick = tokio::time::interval(Duration::from_secs(5));
 
@@ -1250,6 +1251,11 @@ impl StratumServer {
                         _ => Some(Algo::Sha256),
                     };
                     self.broadcast_all(algo, true, false).await;
+                }
+                Ok(_pq_root) = soft_rx.recv() => {
+                    // Non-disruptive PQ STARK bundle Merkle root hot-swap:
+                    // clean_jobs = false keeps in-flight ASIC/GPU work valid.
+                    self.broadcast_all(None, false, false).await;
                 }
                 _ = maint_tick.tick() => {
                     self.check_stale_and_vardiff().await;

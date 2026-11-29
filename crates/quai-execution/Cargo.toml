@@ -5,10 +5,20 @@ edition = "2021"
 publish = false
 license = "GPL-3.0-only"
 
+[features]
+default = ["store"]
+# Persistent redb state storage + C libsecp256k1 acceleration.
+# Disable (`--no-default-features`) for pure-Rust stateless RISC-V zkVM guest
+# builds with zero redb and zero C-FFI dependencies.
+store = ["dep:quai-store", "quai-primitives/c-secp256k1"]
+# Opt-in build flag enabling QIP-A post-quantum EVM precompiles (0x0100..=0x0102)
+# even when Environment.pq_precompiles is not set. Off by default for 100% mainnet parity.
+pq-precompiles = []
+
 [dependencies]
 crypto-bigint = { version = "=0.5.5", default-features = false }
-quai-primitives = { path = "../quai-primitives" }
-quai-store = { path = "../quai-store" }
+quai-primitives = { path = "../quai-primitives", default-features = false }
+quai-store = { path = "../quai-store", optional = true }
 sha2 = "=0.10.9"
 k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "std"] }
 ripemd = "=0.1.3"
@@ -16,6 +26,8 @@ num-bigint = "=0.4.6"
 substrate-bn = "=0.6.0"
 blake2 = "=0.10.6"
 chacha20 = "=0.9.1"
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
+slh-dsa = { version = "=0.2.0-rc.5", default-features = false }
 
 [dev-dependencies]
 prost = "=0.14.4"

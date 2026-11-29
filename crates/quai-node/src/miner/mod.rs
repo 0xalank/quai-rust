@@ -2,6 +2,8 @@
 //! assembly/validation and mining control (`go-quai/core/worker.go`,
 //! `core/slice.go`, `core/types/auxpow*.go`).
 pub mod auxpow;
+#[cfg(feature = "leanvm-prover")]
+pub mod pq_prover;
 pub mod relay;
 pub mod template;
 pub mod worker;
@@ -15,6 +17,6 @@ pub use auxpow::{
 pub use relay::{verify_builder_template, BuilderRelay, VerifiedBuilderTemplate};
 pub use template::{marshal_aux_pow_template, BlockTemplateParams};
 pub use worker::{
-    BuilderSubmitHook, Miner, MinerConfig, MinerMode, StateBlockBuilder, SubmitOutcome,
-    WorkshareLruDump,
+    BuilderSubmitHook, Miner, MinerConfig, MinerMode, PqTemplateState, PqWitnessMode,
+    StateBlockBuilder, SubmitOutcome, WorkshareLruDump,
 };

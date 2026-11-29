@@ -1,11 +1,12 @@
-//! Quai ECDSA public-key recovery on libsecp256k1 (the `secp256k1` crate).
+//! Quai ECDSA public-key recovery.
 //!
-//! Only the curve recovery step lives here. `transaction.rs` still applies
-//! its own scalar, low-S and recovery-bit rules first. This module repeats
-//! them so its result equals the former pure-Rust path for every input:
-//! that path rejected high S inside its final verification step.
-//! `recover_k256` is that former path, kept for differential tests.
+//! Uses C `libsecp256k1` when the default `c-secp256k1` feature is enabled, and
+//! falls back cleanly to pure-Rust `k256` when disabled (e.g. RISC-V zkVM guest
+//! builds with zero C-FFI). Both paths enforce identical scalar, low-S, and
+//! recovery-id contracts.
+#[cfg(feature = "c-secp256k1")]
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+#[cfg(feature = "c-secp256k1")]
 use secp256k1::Message;
 
 const ORDER: [u8; 32] = [
@@ -25,15 +26,22 @@ pub fn recover_pubkey(hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], bit: u8) -> O
     if *r == [0; 32] || *s == [0; 32] || *r >= ORDER || *s >= ORDER || *s > HALF_ORDER {
         return None;
     }
-    let id = RecoveryId::try_from(i32::from(bit)).ok()?;
-    let mut compact = [0u8; 64];
-    compact[..32].copy_from_slice(r);
-    compact[32..].copy_from_slice(s);
-    let sig = RecoverableSignature::from_compact(&compact, id).ok()?;
-    let key = sig.recover_ecdsa(Message::from_digest(*hash)).ok()?;
-    let mut out = [0u8; 64];
-    out.copy_from_slice(&key.serialize_uncompressed()[1..]);
-    Some(out)
+    #[cfg(feature = "c-secp256k1")]
+    {
+        let id = RecoveryId::try_from(i32::from(bit)).ok()?;
+        let mut compact = [0u8; 64];
+        compact[..32].copy_from_slice(r);
+        compact[32..].copy_from_slice(s);
+        let sig = RecoverableSignature::from_compact(&compact, id).ok()?;
+        let key = sig.recover_ecdsa(Message::from_digest(*hash)).ok()?;
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&key.serialize_uncompressed()[1..]);
+        Some(out)
+    }
+    #[cfg(not(feature = "c-secp256k1"))]
+    {
+        recover_k256(hash, r, s, bit)
+    }
 }
 
 /// Former `k256` recovery with the same input contract. Test oracle only.

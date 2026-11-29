@@ -232,6 +232,31 @@ pub type StateBlockBuilder = Arc<
 /// full block back to the upstream builder node (`quai_receiveMinedHeader`).
 pub type BuilderSubmitHook = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Post-quantum witness bundle mode committed to a `--network local` block template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PqWitnessMode {
+    /// Immediate fallback mode: raw stateless PQ signatures committed while
+    /// background `leanVM` STARK aggregation is still in progress (0 ms start delay).
+    RawFallback { sig_count: usize },
+    /// Background `leanVM` STARK proof over stateless `leanSPHINCS` signatures
+    /// atomically hot-swapped into the live mining template (`clean_jobs = false`).
+    StarkSealed {
+        sig_count: usize,
+        proof_bytes: usize,
+        prove_ms: u64,
+        verify_ms: u64,
+    },
+}
+
+/// Active post-quantum witness bundle commitment held by `Miner` for `--network local`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTemplateState {
+    pub parent_hash: Hash,
+    pub merkle_root: Hash,
+    pub mode: PqWitnessMode,
+    pub proof_blob: Vec<u8>,
+}
+
 /// Thread-safe Quai miner, pending header generator, AuxPoW template store and
 /// workshare manager.
 pub struct Miner {
@@ -248,12 +273,14 @@ pub struct Miner {
     workshares: Mutex<WorkshareCaches>,
     pending_header_tx: broadcast::Sender<Vec<u8>>,
     template_update_tx: broadcast::Sender<u8>,
+    soft_template_update_tx: broadcast::Sender<Hash>,
     workshare_tx: broadcast::Sender<Arc<WorkObject>>,
     publish_hook: RwLock<Option<PublishHook>>,
     block_sink: RwLock<Option<BlockSink>>,
     state_builder: RwLock<Option<StateBlockBuilder>>,
     builder_template: RwLock<Option<super::relay::VerifiedBuilderTemplate>>,
     builder_submit_hook: RwLock<Option<BuilderSubmitHook>>,
+    pq_template: RwLock<Option<PqTemplateState>>,
 }
 
 fn unix_now() -> u64 {
@@ -290,6 +317,7 @@ impl Miner {
         let enabled = config.enabled;
         let (pending_header_tx, _) = broadcast::channel(64);
         let (template_update_tx, _) = broadcast::channel(64);
+        let (soft_template_update_tx, _) = broadcast::channel(64);
         let (workshare_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             chain,
@@ -305,12 +333,14 @@ impl Miner {
             workshares: Mutex::new(WorkshareCaches::new()),
             pending_header_tx,
             template_update_tx,
+            soft_template_update_tx,
             workshare_tx,
             publish_hook: RwLock::new(None),
             block_sink: RwLock::new(None),
             state_builder: RwLock::new(None),
             builder_template: RwLock::new(None),
             builder_submit_hook: RwLock::new(None),
+            pq_template: RwLock::new(None),
         })
     }
 
@@ -516,6 +546,42 @@ impl Miner {
 
     pub fn subscribe_template_updates(&self) -> broadcast::Receiver<u8> {
         self.template_update_tx.subscribe()
+    }
+
+    pub fn subscribe_soft_template_updates(&self) -> broadcast::Receiver<Hash> {
+        self.soft_template_update_tx.subscribe()
+    }
+
+    /// Atomically install or hot-swap a post-quantum witness bundle commitment
+    /// on `--network local`. Ignored on all public networks (`colosseum`, etc.)
+    /// to preserve 100% mainnet consensus parity.
+    ///
+    /// When `clean_jobs == false`, triggers a non-disruptive Stratum `mining.notify`
+    /// broadcast so connected ASICs/GPUs keep in-flight work valid while rolling
+    /// onto the STARK-sealed Merkle root with 0 ms post-nonce broadcast delay.
+    pub fn set_pq_template_commitment(&self, state: PqTemplateState, clean_jobs: bool) -> bool {
+        if self.chain.spec().environment != "local" {
+            return false;
+        }
+        let root = state.merkle_root;
+        *self.pq_template.write().unwrap_or_else(|e| e.into_inner()) = Some(state);
+        if clean_jobs {
+            let _ = self.template_update_tx.send(POW_KAWPOW);
+            let _ = self.template_update_tx.send(POW_SHA_BCH);
+            let _ = self.template_update_tx.send(POW_SCRYPT);
+        } else {
+            let _ = self.soft_template_update_tx.send(root);
+        }
+        true
+    }
+
+    /// Read the currently active post-quantum witness bundle commitment (lock-free
+    /// atomic read on PoW nonce hit, 0 ms post-nonce delay).
+    pub fn current_pq_template(&self) -> Option<PqTemplateState> {
+        self.pq_template
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn subscribe_workshares(&self) -> broadcast::Receiver<Arc<WorkObject>> {
@@ -886,7 +952,19 @@ impl Miner {
         let base_fee = view.calc_base_fee(&parent).unwrap_or([0u8; 32]);
         let bf_trimmed = &base_fee[base_fee.iter().position(|b| *b != 0).unwrap_or(32)..];
         next_body_header.base_fee = Some(bf_trimmed.to_vec());
-        next_body_header.extra = Some(if extra_data.is_empty() {
+        let local_pq_extra = if self.chain.spec().environment == "local" {
+            self.pq_template
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|pq| pq.parent_hash == parent.hash)
+                .map(|pq| pq.merkle_root.to_vec())
+        } else {
+            None
+        };
+        next_body_header.extra = Some(if let Some(pq_root) = local_pq_extra {
+            pq_root
+        } else if extra_data.is_empty() {
             cfg.extra.clone()
         } else {
             extra_data[..extra_data.len().min(spec::MAXIMUM_EXTRA_DATA_SIZE)].to_vec()

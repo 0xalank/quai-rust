@@ -31,6 +31,34 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
+fn decode_rlp_slot(raw: &[u8]) -> Result<Hash, &'static str> {
+    if raw.is_empty() {
+        return Err("empty persisted storage value");
+    }
+    let body = if raw[0] < 0x80 {
+        if raw.len() != 1 {
+            return Err("storage trailing bytes");
+        }
+        raw
+    } else {
+        let n = raw[0].checked_sub(0x80).ok_or("storage RLP")? as usize;
+        if n == 0 || n > 32 || raw.len() != n + 1 {
+            return Err("storage RLP width");
+        }
+        let b = &raw[1..];
+        if n == 1 && b[0] < 0x80 {
+            return Err("noncanonical storage byte");
+        }
+        b
+    };
+    if body.len() > 32 || body[0] == 0 {
+        return Err("zero/noncanonical storage");
+    }
+    let mut out = [0; 32];
+    out[32 - body.len()..].copy_from_slice(body);
+    Ok(out)
+}
+
 /// `World::proof`: Merkle proofs of an account and its storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldProof {
@@ -231,7 +259,7 @@ impl Account {
             .get(base.reader.as_ref(), &key)
             .map_err(|e| trie_error(e, true))?;
         raw.map(|v| {
-            crate::state_store::decode_slot(&v).map_err(|e| ReadError::Unavailable(e.to_string()))
+            decode_rlp_slot(&v).map_err(|e| ReadError::Unavailable(e.to_string()))
         })
         .transpose()
         .map(|v| v.unwrap_or([0; 32]))
@@ -574,9 +602,11 @@ impl World {
     pub fn loaded_lockups(&self) -> usize {
         self.lockups.loaded_entries()
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn lockup_state(&self) -> &crate::lockup_state::LockupState {
         &self.lockups
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn set_lockup_reader(
         &mut self,
         root: Hash,
@@ -639,6 +669,7 @@ impl World {
     pub fn validate(&self) -> Result<(), ReadError> {
         self.checked_totals().map(|_| ())
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn from_reader(reader: Arc<dyn AccountReader>, root: Hash, count: u64) -> Self {
         Self {
             base: Some(reader),
@@ -785,6 +816,7 @@ impl World {
         world.validate()?;
         Ok(world)
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn changed_accounts(&self, other: &Self) -> Result<BTreeSet<Address>, ReadError> {
         match (&self.base, &other.base) {
             (None, None) => Ok(self

@@ -180,6 +180,8 @@ contract HybridQuantumVaultTest {
         _bench("ML-DSA-44 [CalldataPK]", 1, 1312, 2420, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true);
         _bench("ML-DSA-44 [SSTORE2]   ", 1, 1312, 2420, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
         _bench("ML-DSA-65 [SSTORE2]   ", 2, 1952, 3309, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
+        _bench("SLH-DSA-128s [Calldata]", 3, 32, 7856, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true);
+        _bench("SLH-DSA-128s [SSTORE2] ", 3, 32, 7856, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
     }
 
     function test_VaultFactory_DeterministicCREATE2() public {
@@ -394,5 +396,191 @@ contract HybridQuantumVaultTest {
         uint256 beforeBal = recipient.received();
         vault.executeSSTORE2PK(address(recipient), 1 ether, "", _fakeBytes(2420, 13), 0, bytes32(0), bytes32(0));
         require(recipient.received() == beforeBal + 1 ether, "PQ-only post-retirement spend failed");
+    }
+
+    function test_PrimarySLHDSA128s_HashOnlyTreasurySpendAndRetirement() public {
+        // Primary ALG_SLHDSA_128S (32 B pk, 7,856 B sig) in CalldataHashOnly mode: zero lattice dependence.
+        bytes memory slhPrimaryPk = _fakeBytes(32, 91);
+        bytes memory slhSigValid = _fakeBytes(7856, 92);
+        bytes memory slhSigForged = _fakeBytes(7856, 92);
+        slhSigForged[slhSigForged.length - 1] = 0xFF;
+
+        uint256 gDeploy0 = gasleft();
+        HybridQuantumVault vault = new HybridQuantumVault{value: 5 ether}(
+            registry,
+            ecOwner,
+            3, // ALG_SLHDSA_128S
+            slhPrimaryPk,
+            HybridQuantumVault.KeyStorageMode.CalldataHashOnly,
+            true,
+            SLH_GUARDIAN_PK,
+            3 days
+        );
+        uint256 deployGas = gDeploy0 - gasleft();
+        require(vault.pqAlgId() == 3 && vault.sstore2PubKeyPtr() == address(0), "primary SLH-DSA setup failed");
+
+        // 1. Forged SLH-DSA-128s primary sig reverts even with valid ECDSA
+        bytes32 d0 = vault.computeDigest(address(recipient), 1 ether, "", 0);
+        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(ecPriv, d0);
+        vm.expectRevert(HybridQuantumVault.InvalidPQSignature.selector);
+        vault.executeCalldataPK(address(recipient), 1 ether, "", slhPrimaryPk, slhSigForged, v0, r0, s0);
+
+        // 2. Valid Hybrid (ECDSA + SLH-DSA-128s) treasury spend succeeds
+        uint256 beforeBal = recipient.received();
+        bytes memory cdHybrid = abi.encodeCall(
+            vault.executeCalldataPK,
+            (address(recipient), 1 ether, "", slhPrimaryPk, slhSigValid, v0, r0, s0)
+        );
+        uint256 gExec0 = gasleft();
+        vault.executeCalldataPK(address(recipient), 1 ether, "", slhPrimaryPk, slhSigValid, v0, r0, s0);
+        uint256 execGasHybrid = gExec0 - gasleft();
+        require(recipient.received() == beforeBal + 1 ether && vault.nonce() == 1, "hybrid SLH-DSA spend failed");
+        emit BenchGas(
+            "SLH-DSA-128s Primary Hybrid",
+            deployGas,
+            execGasHybrid,
+            cdHybrid.length,
+            _calldataGas(cdHybrid),
+            21000 + _calldataGas(cdHybrid) + execGasHybrid
+        );
+
+        // 3. Permanently retire classical ECDSA authority -> pure hash-only SLH-DSA-128s treasury
+        bytes32 retDigest = vault.computeRetireClassicalDigest(vault.nonce());
+        (uint8 vr, bytes32 rr, bytes32 sr) = vm.sign(ecPriv, retDigest);
+        vault.retireClassicalAuthorityCalldataPK(slhPrimaryPk, slhSigValid, vr, rr, sr);
+        require(vault.classicalRetired() && !vault.hybridMode() && vault.ecOwner() == address(0), "retire failed");
+
+        // 4. Pure hash-only PQ spend (zero ECDSA: v=0, r=0, s=0)
+        bytes memory cdPqOnly = abi.encodeCall(
+            vault.executeCalldataPK,
+            (address(recipient), 1 ether, "", slhPrimaryPk, slhSigValid, 0, bytes32(0), bytes32(0))
+        );
+        uint256 gExec1 = gasleft();
+        vault.executeCalldataPK(address(recipient), 1 ether, "", slhPrimaryPk, slhSigValid, 0, bytes32(0), bytes32(0));
+        uint256 execGasPqOnly = gExec1 - gasleft();
+        require(recipient.received() == beforeBal + 2 ether && vault.nonce() == 3, "PQ-only SLH-DSA spend failed");
+        emit BenchGas(
+            "SLH-DSA-128s Primary PQ-Only",
+            deployGas,
+            execGasPqOnly,
+            cdPqOnly.length,
+            _calldataGas(cdPqOnly),
+            21000 + _calldataGas(cdPqOnly) + execGasPqOnly
+        );
+    }
+
+    function test_DualPQ_ThresholdAndGateEnforcement() public {
+        bytes memory pk = _fakeBytes(1312, 1);
+        HybridQuantumVault vault = new HybridQuantumVault{value: 10 ether}(
+            registry, ecOwner, 1, pk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, SLH_GUARDIAN_PK, 3 days
+        );
+
+        bytes memory mldsaSig = _fakeBytes(2420, 41);
+        bytes memory badMldsaSig = _fakeBytes(2420, 41);
+        badMldsaSig[badMldsaSig.length - 1] = 0xFF;
+
+        bytes memory slhSig = _fakeBytes(7856, 42);
+        bytes memory badSlhSig = _fakeBytes(7856, 42);
+        badSlhSig[badSlhSig.length - 1] = 0xFF;
+
+        // 1. Policy configuration requires live SLH-DSA-128s guardian co-signature (forged guardian sig reverts)
+        bytes32 polDigest0 = vault.computeDualPqPolicyDigest(true, 1 ether, 0);
+        (uint8 vp0, bytes32 rp0, bytes32 sp0) = vm.sign(ecPriv, polDigest0);
+        vm.expectRevert(HybridQuantumVault.InvalidGuardianPQSignature.selector);
+        vault.configureDualPqPolicy(true, 1 ether, mldsaSig, badSlhSig, vp0, rp0, sp0);
+
+        // Enable dual-PQ policy with 1 ETH threshold
+        vault.configureDualPqPolicy(true, 1 ether, mldsaSig, slhSig, vp0, rp0, sp0);
+        require(vault.dualPqEnabled() && vault.dualPqThresholdWei() == 1 ether, "dual-PQ policy not set");
+        require(!vault.requiresDualPQ(0.5 ether, 0), "below-threshold plain transfer should be single-PQ");
+        require(vault.requiresDualPQ(1 ether, 0), "at-threshold transfer must require dual-PQ");
+        require(vault.requiresDualPQ(0, 4), "arbitrary contract call must require dual-PQ");
+
+        // 2. Small transfer (< 1 ETH, empty data) succeeds with single-PQ ML-DSA-44
+        uint256 beforeBal = recipient.received();
+        bytes32 dSmall = vault.computeDigest(address(recipient), 0.5 ether, "", vault.nonce());
+        (uint8 vs, bytes32 rs, bytes32 ss) = vm.sign(ecPriv, dSmall);
+        vault.executeSSTORE2PK(address(recipient), 0.5 ether, "", mldsaSig, vs, rs, ss);
+        require(recipient.received() == beforeBal + 0.5 ether, "small hot transfer failed");
+
+        // 3. Large transfer (>= 1 ETH) via single-PQ reverts with DualPQRequired
+        vm.expectRevert(HybridQuantumVault.DualPQRequired.selector);
+        vault.executeSSTORE2PK(address(recipient), 1 ether, "", mldsaSig, vs, rs, ss);
+
+        // 4. Zero-value calldata transfer (e.g. ERC-20 transfer bypass attempt) reverts with DualPQRequired
+        vm.expectRevert(HybridQuantumVault.DualPQRequired.selector);
+        vault.executeSSTORE2PK(address(recipient), 0, hex"a9059cbb", mldsaSig, vs, rs, ss);
+
+        // 5. Unilateral single-PQ key rotation reverts with DualPQRequired while dual-PQ is enabled
+        vm.expectRevert(HybridQuantumVault.DualPQRequired.selector);
+        vault.rotateOwnerKeys(
+            ecOwner, 2, _fakeBytes(1952, 2), HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, mldsaSig, vs, rs, ss
+        );
+
+        // 6. Dual-PQ spend rejects forged SLH-DSA-128s or forged ML-DSA-44 independently
+        bytes32 dDual = vault.computeDualPQDigest(address(recipient), 2 ether, "", vault.nonce());
+        (uint8 vd, bytes32 rd, bytes32 sd) = vm.sign(ecPriv, dDual);
+
+        vm.expectRevert(HybridQuantumVault.InvalidGuardianPQSignature.selector);
+        vault.executeDualPQSSTORE2PK(address(recipient), 2 ether, "", mldsaSig, badSlhSig, vd, rd, sd);
+
+        vm.expectRevert(HybridQuantumVault.InvalidPQSignature.selector);
+        vault.executeDualPQSSTORE2PK(address(recipient), 2 ether, "", badMldsaSig, slhSig, vd, rd, sd);
+
+        // 7. Valid dual-PQ (ECDSA + ML-DSA-44 + SLH-DSA-128s) spend succeeds
+        bytes memory cdDual = abi.encodeCall(
+            vault.executeDualPQSSTORE2PK,
+            (address(recipient), 2 ether, "", mldsaSig, slhSig, vd, rd, sd)
+        );
+        uint256 gDual0 = gasleft();
+        vault.executeDualPQSSTORE2PK(address(recipient), 2 ether, "", mldsaSig, slhSig, vd, rd, sd);
+        uint256 execGasDual = gDual0 - gasleft();
+        require(recipient.received() == beforeBal + 2.5 ether, "dual-PQ spend balance mismatch");
+        emit BenchGas(
+            "Dual-PQ (ML-DSA-44+SLH-DSA) SSTORE2",
+            0,
+            execGasDual,
+            cdDual.length,
+            _calldataGas(cdDual),
+            21000 + _calldataGas(cdDual) + execGasDual
+        );
+
+        // 8. Retire classical authority and verify pure dual-PQ (zero ECDSA) + threshold=0 all-spend gate
+        bytes32 retD = vault.computeRetireClassicalDigest(vault.nonce());
+        (uint8 vret, bytes32 rret, bytes32 sret) = vm.sign(ecPriv, retD);
+        vault.retireClassicalAuthority(mldsaSig, vret, rret, sret);
+
+        // Tighten threshold to 0 (ALL spends require dual-PQ) under pure dual-PQ auth (zero ECDSA)
+        vault.configureDualPqPolicy(true, 0, mldsaSig, slhSig, 0, bytes32(0), bytes32(0));
+        require(vault.requiresDualPQ(1 wei, 0), "threshold=0 must require dual-PQ for every spend");
+
+        vm.expectRevert(HybridQuantumVault.DualPQRequired.selector);
+        vault.executeSSTORE2PK(address(recipient), 0.1 ether, "", mldsaSig, 0, bytes32(0), bytes32(0));
+
+        vault.executeDualPQSSTORE2PK(address(recipient), 1 ether, "", mldsaSig, slhSig, 0, bytes32(0), bytes32(0));
+        require(recipient.received() == beforeBal + 3.5 ether, "post-retirement dual-PQ spend failed");
+    }
+
+    function test_DualPQ_CalldataPKParity() public {
+        bytes memory pk = _fakeBytes(1312, 1);
+        HybridQuantumVault vault = new HybridQuantumVault{value: 5 ether}(
+            registry, ecOwner, 1, pk, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true, SLH_GUARDIAN_PK, 3 days
+        );
+        bytes memory mldsaSig = _fakeBytes(2420, 51);
+        bytes memory slhSig = _fakeBytes(7856, 52);
+
+        bytes32 polDigest = vault.computeDualPqPolicyDigest(true, 0, 0);
+        (uint8 vp, bytes32 rp, bytes32 sp) = vm.sign(ecPriv, polDigest);
+        vault.configureDualPqPolicyCalldataPK(true, 0, pk, mldsaSig, slhSig, vp, rp, sp);
+        require(vault.dualPqEnabled() && vault.dualPqThresholdWei() == 0, "CalldataPK dual-PQ policy failed");
+
+        vm.expectRevert(HybridQuantumVault.DualPQRequired.selector);
+        vault.executeCalldataPK(address(recipient), 0.1 ether, "", pk, mldsaSig, vp, rp, sp);
+
+        uint256 beforeBal = recipient.received();
+        bytes32 dDual = vault.computeDualPQDigest(address(recipient), 1 ether, "", vault.nonce());
+        (uint8 vd, bytes32 rd, bytes32 sd) = vm.sign(ecPriv, dDual);
+        vault.executeDualPQCalldataPK(address(recipient), 1 ether, "", pk, mldsaSig, slhSig, vd, rd, sd);
+        require(recipient.received() == beforeBal + 1 ether, "CalldataPK dual-PQ spend failed");
     }
 }

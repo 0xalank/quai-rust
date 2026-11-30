@@ -61,9 +61,12 @@ library SSTORE2 {
 ///         Combines:
 ///           1. SSTORE2 runtime-bytecode public key storage (or 32-byte hash-only calldata mode)
 ///           2. Full 32-byte Keccak-256 public key commitment (128-bit PQ preimage security)
-///           3. Hybrid ECDSA (low-S enforced) + NIST FIPS 204 ML-DSA authorization
-///           4. Stateless NIST FIPS 205 SLH-DSA-128s cold guardian with 3-day timelock + owner veto
-///           5. Strict CEI ordering and storage reentrancy lock
+///           3. Hybrid ECDSA (low-S enforced) + NIST FIPS 204 ML-DSA or FIPS 205 SLH-DSA-128s primary auth
+///           4. Optional dual-PQ AND-gate spending policy (primary PQ + hash-based SLH-DSA-128s co-signature
+///              for all spends or above a configurable wei threshold / any contract call)
+///           5. Stateless NIST FIPS 205 SLH-DSA-128s cold guardian with 3-day timelock + owner veto
+///           6. One-way permanent classical ECDSA retirement preserving the live vault address
+///           7. Strict CEI ordering and storage reentrancy lock
 contract HybridQuantumVault {
     /// @dev Half of secp256k1 curve order N/2 (EIP-2 low-S malleability bound).
     uint256 private constant SECP256K1_HALF_ORDER =
@@ -73,6 +76,8 @@ contract HybridQuantumVault {
     uint64 public constant MIN_RECOVERY_DELAY = 3 days;
 
     bytes32 private constant EXEC_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_EXEC_V1");
+    bytes32 private constant EXEC_DUAL_PQ_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_EXEC_DUAL_PQ_V1");
+    bytes32 private constant DUAL_PQ_POLICY_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_DUAL_PQ_POLICY_V1");
     bytes32 private constant ROTATE_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_ROTATE_V1");
     bytes32 private constant CANCEL_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_CANCEL_V1");
     bytes32 private constant GUARDIAN_DOMAIN = keccak256("QUAI_HYBRID_QUANTUM_VAULT_GUARDIAN_V1");
@@ -103,10 +108,17 @@ contract HybridQuantumVault {
     ///         and can never be re-enabled by rotation or guardian recovery.
     bool    public classicalRetired;
 
-    /// @notice 32-byte SLH-DSA-SHAKE-128s public key (fits in 1 storage slot; hash-only cold backup).
+    /// @notice 32-byte SLH-DSA-128s public key (fits in 1 storage slot; hash-only cold backup & dual-PQ co-signer).
     bytes32 public slhGuardianPubKey;
     uint64  public recoveryDelay;
     PendingRecovery public pendingRecovery;
+
+    /// @notice Opt-in dual-PQ spending policy: when true, any spend with
+    ///         `value >= dualPqThresholdWei || data.length > 0` (or ALL spends when
+    ///         `dualPqThresholdWei == 0`) requires BOTH the primary PQ key AND the
+    ///         hash-based SLH-DSA-128s guardian key via `executeDualPQ*`.
+    bool    public dualPqEnabled;
+    uint256 public dualPqThresholdWei;
 
     uint256 public nonce;
     uint256 private _lock = 1;
@@ -121,6 +133,8 @@ contract HybridQuantumVault {
     error NoSSTORE2Pointer();
     error InvalidECDSASignature();
     error InvalidPQSignature();
+    error InvalidGuardianPQSignature();
+    error DualPQRequired();
     error CallFailed(bytes revertData);
     error NoGuardianConfigured();
     error RecoveryNotPending();
@@ -129,12 +143,20 @@ contract HybridQuantumVault {
     error ClassicalAuthorityRetired();
 
     event ClassicalAuthorityPermanentlyRetired(uint256 indexed nonce);
+    event DualPqPolicyUpdated(bool enabled, uint256 thresholdWei, uint256 indexed nonce);
 
     event Executed(
         address indexed to,
         uint256 value,
         uint256 indexed nonce,
         uint8 algId,
+        bool hybrid
+    );
+    event ExecutedDualPQ(
+        address indexed to,
+        uint256 value,
+        uint256 indexed nonce,
+        uint8 primaryAlgId,
         bool hybrid
     );
     event KeysRotated(
@@ -215,6 +237,36 @@ contract HybridQuantumVault {
         );
     }
 
+    /// @notice Compute the domain-separated signing digest for dual-PQ (primary PQ + SLH-DSA-128s) execution.
+    function computeDualPQDigest(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        uint256 _nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(EXEC_DUAL_PQ_DOMAIN, block.chainid, address(this), to, value, keccak256(data), _nonce)
+        );
+    }
+
+    /// @notice Compute the domain-separated signing digest for updating the dual-PQ spending policy.
+    function computeDualPqPolicyDigest(
+        bool enabled,
+        uint256 thresholdWei,
+        uint256 _nonce
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(DUAL_PQ_POLICY_DOMAIN, block.chainid, address(this), enabled, thresholdWei, _nonce)
+        );
+    }
+
+    /// @notice Returns true if a spend of `(value, dataLength)` requires dual-PQ co-signing under current policy.
+    function requiresDualPQ(uint256 value, uint256 dataLength) public view returns (bool) {
+        if (!dualPqEnabled) return false;
+        if (dualPqThresholdWei == 0) return true;
+        return value >= dualPqThresholdWei || dataLength > 0;
+    }
+
     /// @notice Compute the signing digest for guardian recovery initiation.
     function computeGuardianDigest(
         uint8 newAlgId,
@@ -282,6 +334,7 @@ contract HybridQuantumVault {
         bytes32 s
     ) external nonReentrant returns (bytes memory res) {
         if (to == address(0)) revert ZeroTarget();
+        if (requiresDualPQ(value, data.length)) revert DualPQRequired();
         address ptr = sstore2PubKeyPtr;
         if (ptr == address(0)) revert NoSSTORE2Pointer();
 
@@ -310,6 +363,7 @@ contract HybridQuantumVault {
         bytes32 s
     ) external nonReentrant returns (bytes memory res) {
         if (to == address(0)) revert ZeroTarget();
+        if (requiresDualPQ(value, data.length)) revert DualPQRequired();
         if (keccak256(pqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
 
         uint256 curNonce = nonce;
@@ -321,6 +375,105 @@ contract HybridQuantumVault {
 
         res = _dispatch(to, value, data);
         emit Executed(to, value, curNonce, pqAlgId, hybridMode);
+    }
+
+    /// @notice Execute a vault transaction requiring BOTH the SSTORE2-stored primary PQ key
+    ///         AND the hash-based SLH-DSA-128s guardian key (independent lattice + hash AND-gate).
+    function executeDualPQSSTORE2PK(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        bytes calldata primaryPqSig,
+        bytes calldata slhGuardianSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant returns (bytes memory res) {
+        if (to == address(0)) revert ZeroTarget();
+        if (slhGuardianPubKey == bytes32(0)) revert NoGuardianConfigured();
+        address ptr = sstore2PubKeyPtr;
+        if (ptr == address(0)) revert NoSSTORE2Pointer();
+
+        bytes memory pk = SSTORE2.read(ptr);
+        if (keccak256(pk) != pqPubKeyHash) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeDualPQDigest(to, value, data, curNonce);
+        _verifyOwnerAuthStored(digest, pk, primaryPqSig, v, r, s);
+        _verifyGuardianSlhDsa(digest, slhGuardianSig);
+
+        res = _dispatch(to, value, data);
+        emit ExecutedDualPQ(to, value, curNonce, pqAlgId, hybridMode);
+    }
+
+    /// @notice Execute a vault transaction in CalldataHashOnly mode requiring BOTH the primary
+    ///         PQ key AND the hash-based SLH-DSA-128s guardian key.
+    function executeDualPQCalldataPK(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        bytes calldata primaryPqPubKey,
+        bytes calldata primaryPqSig,
+        bytes calldata slhGuardianSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant returns (bytes memory res) {
+        if (to == address(0)) revert ZeroTarget();
+        if (slhGuardianPubKey == bytes32(0)) revert NoGuardianConfigured();
+        if (keccak256(primaryPqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeDualPQDigest(to, value, data, curNonce);
+        if (hybridMode) _verifyECDSA(digest, v, r, s);
+        if (!registry.verify(pqAlgId, digest, primaryPqPubKey, primaryPqSig)) {
+            revert InvalidPQSignature();
+        }
+        _verifyGuardianSlhDsa(digest, slhGuardianSig);
+
+        res = _dispatch(to, value, data);
+        emit ExecutedDualPQ(to, value, curNonce, pqAlgId, hybridMode);
+    }
+
+    /// @notice Enable, tune, or disable the dual-PQ spending policy (SSTORE2 key mode).
+    ///         Always requires BOTH owner auth AND a live SLH-DSA-128s guardian signature so:
+    ///         (1) enabling proves the guardian key is active & valid before locking funds, and
+    ///         (2) a compromised primary lattice key can never disable or relax the threshold.
+    function configureDualPqPolicy(
+        bool enabled,
+        uint256 thresholdWei,
+        bytes calldata primaryPqSig,
+        bytes calldata slhGuardianSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        address ptr = sstore2PubKeyPtr;
+        if (ptr == address(0)) revert NoSSTORE2Pointer();
+        bytes memory pk = SSTORE2.read(ptr);
+        if (keccak256(pk) != pqPubKeyHash) revert BadPubKeyHash();
+        _configureDualPqPolicyInternal(enabled, thresholdWei, pk, primaryPqSig, slhGuardianSig, v, r, s);
+    }
+
+    /// @notice Enable, tune, or disable the dual-PQ spending policy (CalldataHashOnly mode).
+    function configureDualPqPolicyCalldataPK(
+        bool enabled,
+        uint256 thresholdWei,
+        bytes calldata primaryPqPubKey,
+        bytes calldata primaryPqSig,
+        bytes calldata slhGuardianSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external nonReentrant {
+        if (keccak256(primaryPqPubKey) != pqPubKeyHash) revert BadPubKeyHash();
+        _configureDualPqPolicyInternal(
+            enabled, thresholdWei, primaryPqPubKey, primaryPqSig, slhGuardianSig, v, r, s
+        );
     }
 
     /// @notice Owner-authorized key/algorithm rotation (SSTORE2 key mode; immediate, no 3-day timelock).
@@ -504,6 +657,9 @@ contract HybridQuantumVault {
         bytes32 r,
         bytes32 s
     ) internal {
+        // When dual-PQ protection is active, single-PQ owner rotation is blocked so a
+        // compromised primary lattice key cannot swap out the owner key unilaterally.
+        if (dualPqEnabled) revert DualPQRequired();
         if (classicalRetired && (newHybridMode || newEcOwner != address(0))) {
             revert ClassicalAuthorityRetired();
         }
@@ -575,6 +731,37 @@ contract HybridQuantumVault {
 
         delete pendingRecovery;
         emit RecoveryCancelled(curNonce);
+    }
+
+    function _configureDualPqPolicyInternal(
+        bool enabled,
+        uint256 thresholdWei,
+        bytes memory pk,
+        bytes calldata primaryPqSig,
+        bytes calldata slhGuardianSig,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal {
+        if (slhGuardianPubKey == bytes32(0)) revert NoGuardianConfigured();
+
+        uint256 curNonce = nonce;
+        nonce = curNonce + 1;
+
+        bytes32 digest = computeDualPqPolicyDigest(enabled, thresholdWei, curNonce);
+        _verifyOwnerAuthStored(digest, pk, primaryPqSig, v, r, s);
+        _verifyGuardianSlhDsa(digest, slhGuardianSig);
+
+        dualPqEnabled = enabled;
+        dualPqThresholdWei = enabled ? thresholdWei : 0;
+        emit DualPqPolicyUpdated(dualPqEnabled, dualPqThresholdWei, curNonce);
+    }
+
+    function _verifyGuardianSlhDsa(bytes32 digest, bytes calldata slhSig) internal view {
+        bytes memory gpk = abi.encodePacked(slhGuardianPubKey);
+        if (!registry.verifyStored(registry.ALG_SLHDSA_128S(), digest, gpk, slhSig)) {
+            revert InvalidGuardianPQSignature();
+        }
     }
 
     function _verifyOwnerAuthStored(

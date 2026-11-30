@@ -66,6 +66,7 @@ use quai_primitives::{
     Hash,
 };
 use serde_json::{json, Value};
+use slh_dsa::{Shake128s, SigningKey as SlhSigningKey};
 use std::path::PathBuf;
 
 const CHAIN_ID: u64 = 1337;
@@ -580,6 +581,113 @@ fn encode_retire_calldata_pk(
     call
 }
 
+fn encode_compute_dual_pq_digest_call(recipient: Address, value: u128, nonce: u64) -> Vec<u8> {
+    let mut call = Vec::new();
+    call.extend_from_slice(&selector("computeDualPQDigest(address,uint256,bytes,uint256)"));
+    call.extend_from_slice(&abi_word_addr(recipient));
+    call.extend_from_slice(&abi_word_u128(value));
+    call.extend_from_slice(&abi_word_u64(4 * 32));
+    call.extend_from_slice(&abi_word_u64(nonce));
+    call.extend_from_slice(&abi_bytes_tail(&[]));
+    call
+}
+
+fn encode_compute_dual_pq_policy_digest_call(
+    enabled: bool,
+    threshold_wei: u128,
+    nonce: u64,
+) -> Vec<u8> {
+    let mut call = Vec::new();
+    call.extend_from_slice(&selector("computeDualPqPolicyDigest(bool,uint256,uint256)"));
+    call.extend_from_slice(&abi_word_u64(u64::from(enabled)));
+    call.extend_from_slice(&abi_word_u128(threshold_wei));
+    call.extend_from_slice(&abi_word_u64(nonce));
+    call
+}
+
+fn encode_configure_dual_pq_policy(
+    enabled: bool,
+    threshold_wei: u128,
+    primary_sig: &[u8],
+    slh_sig: &[u8],
+    v: u8,
+    r: [u8; 32],
+    s: [u8; 32],
+) -> Vec<u8> {
+    let primary_tail = abi_bytes_tail(primary_sig);
+    let slh_tail = abi_bytes_tail(slh_sig);
+    let primary_offset = 7 * 32;
+    let slh_offset = primary_offset + primary_tail.len();
+    let mut call = Vec::new();
+    call.extend_from_slice(&selector(
+        "configureDualPqPolicy(bool,uint256,bytes,bytes,uint8,bytes32,bytes32)",
+    ));
+    call.extend_from_slice(&abi_word_u64(u64::from(enabled)));
+    call.extend_from_slice(&abi_word_u128(threshold_wei));
+    call.extend_from_slice(&abi_word_u64(primary_offset as u64));
+    call.extend_from_slice(&abi_word_u64(slh_offset as u64));
+    call.extend_from_slice(&abi_word_u64(u64::from(v)));
+    call.extend_from_slice(&r);
+    call.extend_from_slice(&s);
+    call.extend_from_slice(&primary_tail);
+    call.extend_from_slice(&slh_tail);
+    call
+}
+
+fn encode_execute_dual_pq_sstore2(
+    recipient: Address,
+    value: u128,
+    primary_sig: &[u8],
+    slh_sig: &[u8],
+    v: u8,
+    r: [u8; 32],
+    s: [u8; 32],
+) -> Vec<u8> {
+    let empty_tail = abi_bytes_tail(&[]);
+    let primary_tail = abi_bytes_tail(primary_sig);
+    let slh_tail = abi_bytes_tail(slh_sig);
+    let data_offset = 8 * 32;
+    let primary_offset = data_offset + empty_tail.len();
+    let slh_offset = primary_offset + primary_tail.len();
+    let mut call = Vec::new();
+    call.extend_from_slice(&selector(
+        "executeDualPQSSTORE2PK(address,uint256,bytes,bytes,bytes,uint8,bytes32,bytes32)",
+    ));
+    call.extend_from_slice(&abi_word_addr(recipient));
+    call.extend_from_slice(&abi_word_u128(value));
+    call.extend_from_slice(&abi_word_u64(data_offset as u64));
+    call.extend_from_slice(&abi_word_u64(primary_offset as u64));
+    call.extend_from_slice(&abi_word_u64(slh_offset as u64));
+    call.extend_from_slice(&abi_word_u64(u64::from(v)));
+    call.extend_from_slice(&r);
+    call.extend_from_slice(&s);
+    call.extend_from_slice(&empty_tail);
+    call.extend_from_slice(&primary_tail);
+    call.extend_from_slice(&slh_tail);
+    call
+}
+
+fn deterministic_slhdsa_128s(label: &[u8]) -> (SlhSigningKey<Shake128s>, Hash) {
+    let mut s1 = label.to_vec();
+    s1.extend_from_slice(b"-sk");
+    let mut s2 = label.to_vec();
+    s2.extend_from_slice(b"-pk");
+    let h1 = keccak(&s1);
+    let h2 = keccak(&s2);
+    let sk = SlhSigningKey::<Shake128s>::slh_keygen_internal(&h1[..16], &h1[16..32], &h2[..16]);
+    let pk_bytes = sk.as_ref().to_bytes();
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(pk_bytes.as_slice());
+    (sk, pk)
+}
+
+fn sign_slhdsa_128s(sk: &SlhSigningKey<Shake128s>, digest: &Hash) -> Vec<u8> {
+    let sig = sk
+        .try_sign_with_context(digest, &[], None)
+        .expect("deterministic SLH-DSA-SHAKE-128s sign");
+    sig.to_bytes().as_slice().to_vec()
+}
+
 #[test]
 fn qip_a_two_client_activation_and_reorg_parity() {
     let artifacts: Value = serde_json::from_str(include_str!(
@@ -614,12 +722,20 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     let (owner_sk, owner_addr) = grind_local_ecdsa_key(b"qip-a-two-client-owner");
     let (_recip_a_sk, recipient_a) = grind_local_ecdsa_key(b"qip-a-two-client-recipient-a");
     let (_recip_b_sk, recipient_b) = grind_local_ecdsa_key(b"qip-a-two-client-recipient-b");
+    let (_recip_slh_sk, recipient_slh) = grind_local_ecdsa_key(b"qip-a-two-client-recipient-slh");
 
     // Deterministic NIST FIPS 204 ML-DSA-44 keypair (1,312 B pk, 2,420 B sig).
     let mldsa_seed = keccak(b"qip-a-two-client-mldsa44-seed");
     let (mldsa_pk, mldsa_sk) = ml_dsa_44::KG::keygen_from_seed(&mldsa_seed);
     let mldsa_pk_bytes = mldsa_pk.into_bytes();
-    let slh_guardian_pk = keccak(b"qip-a-two-client-slh-guardian-pk");
+
+    // Deterministic NIST FIPS 205 SLH-DSA-SHAKE-128s keypairs (32 B pk, 7,856 B sig):
+    // 1. Guardian / dual-PQ co-signer key
+    // 2. Primary hash-only treasury spending key (zero lattice dependence)
+    let (slh_guardian_sk, slh_guardian_pk) =
+        deterministic_slhdsa_128s(b"qip-a-two-client-slh-guardian");
+    let (slh_primary_sk, slh_primary_pk) =
+        deterministic_slhdsa_128s(b"qip-a-two-client-slh-primary");
 
     // Direct 3,764 B input for 0x0100 VERIFY_MLDSA44 pre-activation vs activation check.
     let probe_msg = keccak(b"qip-a-activation-boundary-probe");
@@ -912,7 +1028,143 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     );
 
     // =========================================================================
-    // REORG BACK ACROSS ACTIVATION BOUNDARY (height 7 -> height 4)
+    // FORK A — BLOCK 8: Dual-PQ (ML-DSA-44 + SLH-DSA-128s) policy, rejection, & spend
+    // =========================================================================
+    let ctx8 = block_context(8, BASE_TIMESTAMP + 8 * 5, world.account_count(), &forks);
+    // 8.0: Enable dual-PQ policy with threshold = 1 QUAI (post-retirement, zero ECDSA,
+    //      authorized by BOTH ML-DSA-44 AND real NIST FIPS 205 SLH-DSA-SHAKE-128s).
+    let pol_digest_a: Hash = static_call(
+        &world,
+        &ctx8,
+        deployer_addr,
+        vault_a,
+        encode_compute_dual_pq_policy_digest_call(true, ONE_QUAI, 3),
+    )
+    .try_into()
+    .unwrap();
+    let pol_mldsa_sig = mldsa_sk
+        .try_sign_with_seed(&[0u8; 32], &pol_digest_a, &[])
+        .unwrap();
+    let pol_slh_sig = sign_slhdsa_128s(&slh_guardian_sk, &pol_digest_a);
+    let configure_dual_a = encode_configure_dual_pq_policy(
+        true,
+        ONE_QUAI,
+        &pol_mldsa_sig,
+        &pol_slh_sig,
+        0,
+        [0; 32],
+        [0; 32],
+    );
+
+    // 8.1: Attempt single-PQ executeSSTORE2PK of 1 QUAI (>= threshold) -> MUST REVERT (DualPQRequired)
+    let single_blocked_digest: Hash = static_call(
+        &world,
+        &ctx8,
+        deployer_addr,
+        vault_a,
+        encode_compute_digest_call(recipient_a, ONE_QUAI, 4),
+    )
+    .try_into()
+    .unwrap();
+    let single_blocked_sig = mldsa_sk
+        .try_sign_with_seed(&[0u8; 32], &single_blocked_digest, &[])
+        .unwrap();
+    let single_blocked_call =
+        encode_execute_sstore2(recipient_a, ONE_QUAI, &single_blocked_sig, 0, [0; 32], [0; 32]);
+
+    // 8.2: Dual-PQ spend with valid ML-DSA-44 + 1-bit flipped SLH-DSA-128s -> MUST REVERT
+    let dual_digest_a: Hash = static_call(
+        &world,
+        &ctx8,
+        deployer_addr,
+        vault_a,
+        encode_compute_dual_pq_digest_call(recipient_a, ONE_QUAI, 4),
+    )
+    .try_into()
+    .unwrap();
+    let dual_mldsa_sig = mldsa_sk
+        .try_sign_with_seed(&[0u8; 32], &dual_digest_a, &[])
+        .unwrap();
+    let dual_slh_sig = sign_slhdsa_128s(&slh_guardian_sk, &dual_digest_a);
+    let mut forged_dual_slh_sig = dual_slh_sig.clone();
+    forged_dual_slh_sig[100] ^= 0x01;
+    let forged_dual_call = encode_execute_dual_pq_sstore2(
+        recipient_a,
+        ONE_QUAI,
+        &dual_mldsa_sig,
+        &forged_dual_slh_sig,
+        0,
+        [0; 32],
+        [0; 32],
+    );
+
+    // 8.3: Valid Dual-PQ (ML-DSA-44 + SLH-DSA-SHAKE-128s) 1 QUAI spend -> SUCCEEDS (0x0100 + 0x0102)!
+    let valid_dual_call = encode_execute_dual_pq_sstore2(
+        recipient_a,
+        ONE_QUAI,
+        &dual_mldsa_sig,
+        &dual_slh_sig,
+        0,
+        [0; 32],
+        [0; 32],
+    );
+
+    let b8a = execute_block(
+        "fork_a_block_8_dual_pq_policy_and_mldsa_plus_slhdsa_spend",
+        "fork_a",
+        8,
+        BASE_TIMESTAMP + 8 * 5,
+        &forks,
+        &mut world,
+        &deployer_sk,
+        deployer_addr,
+        &mut deployer_nonce,
+        vec![
+            (
+                "sstore2_configure_dual_pq_policy",
+                Some(vault_a),
+                0,
+                1_000_000,
+                configure_dual_a,
+            ),
+            (
+                "sstore2_single_pq_blocked_by_dual_policy",
+                Some(vault_a),
+                0,
+                500_000,
+                single_blocked_call,
+            ),
+            (
+                "sstore2_dual_pq_forged_slhdsa_reverts",
+                Some(vault_a),
+                0,
+                1_000_000,
+                forged_dual_call,
+            ),
+            (
+                "sstore2_dual_pq_mldsa44_slhdsa128s_spend",
+                Some(vault_a),
+                0,
+                1_000_000,
+                valid_dual_call,
+            ),
+        ],
+    );
+    assert_eq!(b8a.txs[0].status, 1, "configureDualPqPolicy must succeed");
+    assert_eq!(b8a.txs[1].status, 0, "single-PQ spend >= threshold must revert");
+    assert_eq!(b8a.txs[2].status, 0, "forged SLH-DSA-128s guardian sig must revert");
+    assert_eq!(b8a.txs[3].status, 1, "valid dual-PQ (ML-DSA-44 + SLH-DSA-128s) spend must succeed");
+    assert_eq!(
+        world.account(&recipient_a).unwrap().unwrap().balance,
+        word_u128(3 * ONE_QUAI)
+    );
+    assert_eq!(
+        world.account(&vault_a).unwrap().unwrap().balance,
+        word_u128(2 * ONE_QUAI)
+    );
+
+    // =========================================================================
+    // REORG BACK ACROSS ACTIVATION BOUNDARY (height 8 -> height 4)
     // =========================================================================
     let mut world_b = reorg_anchor_world;
     let mut nonce_b = reorg_anchor_nonce;
@@ -1069,8 +1321,147 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     );
     assert_ne!(b6b.evm_root, b6a.evm_root, "Fork A and Fork B state roots diverge");
 
+    // =========================================================================
+    // FORK B — BLOCK 7': Primary SLH-DSA-128s Hash-Only Treasury (zero lattice!)
+    // =========================================================================
+    let vault_slh_deploy = encode_vault_deploy(
+        &vault_init,
+        registry_addr,
+        owner_addr,
+        3, // ALG_SLHDSA_128S (0x0102) as PRIMARY spending key!
+        0, // KeyStorageMode.CalldataHashOnly (optimal for 32 B pk)
+        true,
+        slh_guardian_pk,
+        3 * 86_400,
+        &slh_primary_pk,
+    );
+    let b7b_deploy = execute_block(
+        "fork_b_block_7_primary_slhdsa128s_treasury_deploy",
+        "fork_b",
+        7,
+        BASE_TIMESTAMP + 7 * 5 + 1,
+        &forks,
+        &mut world_b,
+        &deployer_sk,
+        deployer_addr,
+        &mut nonce_b,
+        vec![(
+            "deploy_primary_slhdsa128s_treasury_vault",
+            None,
+            4 * ONE_QUAI,
+            6_000_000,
+            vault_slh_deploy,
+        )],
+    );
+    assert_eq!(b7b_deploy.txs[0].status, 1);
+    let vault_slh = b7b_deploy.txs[0]
+        .contract_address
+        .expect("primary SLH-DSA vault contract address");
+
+    // Block 8': Hybrid (ECDSA + SLH-DSA-128s) spend + permanent classical retirement + pure hash-only SLH-DSA-128s spend
+    let ctx8b = block_context(8, BASE_TIMESTAMP + 8 * 5 + 1, world_b.account_count(), &forks);
+    let slh_d0: Hash = static_call(
+        &world_b,
+        &ctx8b,
+        deployer_addr,
+        vault_slh,
+        encode_compute_digest_call(recipient_slh, ONE_QUAI, 0),
+    )
+    .try_into()
+    .unwrap();
+    let (vs0, rs0, ss0) = sign_ecdsa_digest(&owner_sk, &slh_d0);
+    let slh_sig0 = sign_slhdsa_128s(&slh_primary_sk, &slh_d0);
+    let slh_hybrid_spend = encode_execute_calldata_pk(
+        recipient_slh,
+        ONE_QUAI,
+        &slh_primary_pk,
+        &slh_sig0,
+        vs0,
+        rs0,
+        ss0,
+    );
+
+    let slh_ret_d: Hash = static_call(
+        &world_b,
+        &ctx8b,
+        deployer_addr,
+        vault_slh,
+        encode_compute_retire_digest_call(1),
+    )
+    .try_into()
+    .unwrap();
+    let (vsr, rsr, ssr) = sign_ecdsa_digest(&owner_sk, &slh_ret_d);
+    let slh_sig_ret = sign_slhdsa_128s(&slh_primary_sk, &slh_ret_d);
+    let slh_retire = encode_retire_calldata_pk(&slh_primary_pk, &slh_sig_ret, vsr, rsr, ssr);
+
+    let slh_d2: Hash = static_call(
+        &world_b,
+        &ctx8b,
+        deployer_addr,
+        vault_slh,
+        encode_compute_digest_call(recipient_slh, ONE_QUAI, 2),
+    )
+    .try_into()
+    .unwrap();
+    let slh_sig2 = sign_slhdsa_128s(&slh_primary_sk, &slh_d2);
+    let slh_pq_only_spend = encode_execute_calldata_pk(
+        recipient_slh,
+        ONE_QUAI,
+        &slh_primary_pk,
+        &slh_sig2,
+        0,
+        [0; 32],
+        [0; 32],
+    );
+
+    let b8b = execute_block(
+        "fork_b_block_8_primary_slhdsa128s_spend_retire_and_hash_only",
+        "fork_b",
+        8,
+        BASE_TIMESTAMP + 8 * 5 + 1,
+        &forks,
+        &mut world_b,
+        &deployer_sk,
+        deployer_addr,
+        &mut nonce_b,
+        vec![
+            (
+                "slhdsa128s_primary_hybrid_spend_1_quai",
+                Some(vault_slh),
+                0,
+                1_000_000,
+                slh_hybrid_spend,
+            ),
+            (
+                "slhdsa128s_primary_retire_classical",
+                Some(vault_slh),
+                0,
+                1_000_000,
+                slh_retire,
+            ),
+            (
+                "slhdsa128s_primary_hash_only_spend_1_quai",
+                Some(vault_slh),
+                0,
+                1_000_000,
+                slh_pq_only_spend,
+            ),
+        ],
+    );
+    assert_eq!(b8b.txs[0].status, 1, "SLH-DSA-128s primary hybrid spend must succeed");
+    assert_eq!(b8b.txs[1].status, 1, "SLH-DSA-128s primary retireClassicalAuthority must succeed");
+    assert_eq!(b8b.txs[2].status, 1, "SLH-DSA-128s pure hash-only spend must succeed");
+    assert_eq!(
+        world_b.account(&recipient_slh).unwrap().unwrap().balance,
+        word_u128(2 * ONE_QUAI)
+    );
+    assert_eq!(
+        world_b.account(&vault_slh).unwrap().unwrap().balance,
+        word_u128(2 * ONE_QUAI)
+    );
+
     let fixture = json!({
-        "description": "Deterministic two-client (quai-rust <-> go-quai) QIP-A activation and reorg parity fixture",
+        "description": "Deterministic two-client (quai-rust <-> go-quai) QIP-A activation, reorg, dual-PQ (ML-DSA-44+SLH-DSA-128s), and primary SLH-DSA-128s hash-only treasury parity fixture",
         "chain_id": CHAIN_ID,
         "location": [LOCATION[0], LOCATION[1]],
         "activation_height": ACTIVATION_HEIGHT,
@@ -1088,15 +1479,17 @@ fn qip_a_two_client_activation_and_reorg_parity() {
             "registry": encode_hex(&registry_addr),
             "vault_a_sstore2": encode_hex(&vault_a),
             "vault_b_calldata_pk": encode_hex(&vault_b),
+            "vault_slh_primary": encode_hex(&vault_slh),
             "recipient_a": encode_hex(&recipient_a),
             "recipient_b": encode_hex(&recipient_b),
+            "recipient_slh": encode_hex(&recipient_slh),
         },
         "common_prefix": [block_to_json(&b3), block_to_json(&b4)],
         "reorg_anchor_height": 4,
         "reorg_anchor_evm_root": encode_hex(&reorg_anchor_root),
         "reorg_anchor_state_size": b4.post_state_size,
-        "fork_a": [block_to_json(&b5a), block_to_json(&b6a), block_to_json(&b7a)],
-        "fork_b": [block_to_json(&b5b_deploy), block_to_json(&b6b)],
+        "fork_a": [block_to_json(&b5a), block_to_json(&b6a), block_to_json(&b7a), block_to_json(&b8a)],
+        "fork_b": [block_to_json(&b5b_deploy), block_to_json(&b6b), block_to_json(&b7b_deploy), block_to_json(&b8b)],
     });
 
     let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1113,7 +1506,7 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     }
 
     println!("=== QIP-A Two-Client Activation & Reorg Summary (quai-rust) ===");
-    for b in [&b3, &b4, &b5a, &b6a, &b7a, &b5b_deploy, &b6b] {
+    for b in [&b3, &b4, &b5a, &b6a, &b7a, &b8a, &b5b_deploy, &b6b, &b7b_deploy, &b8b] {
         println!(
             "  [{:6}] height={} pq_active={:<5} evm_root={} receipt_root={} state_size={}",
             b.fork,

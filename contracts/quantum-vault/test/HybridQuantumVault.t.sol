@@ -112,6 +112,7 @@ contract HybridQuantumVaultTest {
         _installMock(address(0x0100), 40,  32 + 1312 + 2420); // ML-DSA-44    (~12k gas)
         _installMock(address(0x0101), 62,  32 + 1952 + 3309); // ML-DSA-65    (~18k gas)
         _installMock(address(0x0102), 320, 32 +   32 + 7856); // SLH-DSA-128s (~85k gas)
+        _installMock(address(0x0103), 84,  32 + 2592 + 4627); // ML-DSA-87    (~24k gas, CNSA 2.0)
     }
 
     function _installMock(address precompile, uint256 iters, uint256 expectedLen) internal {
@@ -182,6 +183,8 @@ contract HybridQuantumVaultTest {
         _bench("ML-DSA-65 [SSTORE2]   ", 2, 1952, 3309, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
         _bench("SLH-DSA-128s [Calldata]", 3, 32, 7856, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true);
         _bench("SLH-DSA-128s [SSTORE2] ", 3, 32, 7856, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
+        _bench("ML-DSA-87 [CalldataPK]", 4, 2592, 4627, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true);
+        _bench("ML-DSA-87 [SSTORE2]   ", 4, 2592, 4627, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
     }
 
     function test_VaultFactory_DeterministicCREATE2() public {
@@ -291,8 +294,8 @@ contract HybridQuantumVaultTest {
             registry, ecOwner, 1, pk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, SLH_GUARDIAN_PK, 1 days
         );
 
-        // ALG_MAYO_2 (5) is inactive by default in QIP-A registry
-        bytes memory mayoPk = _fakeBytes(4368, 5);
+        // ALG_MAYO_2 (5) is inactive by default in QIP-20 registry (revised Round-3: 2,928 B pk / 239 B sig)
+        bytes memory mayoPk = _fakeBytes(2928, 5);
         vm.expectRevert(abi.encodeWithSelector(HybridQuantumVault.InvalidAlgorithm.selector, uint8(5)));
         new HybridQuantumVault(
             registry, ecOwner, 5, mayoPk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, SLH_GUARDIAN_PK, 3 days
@@ -317,7 +320,7 @@ contract HybridQuantumVaultTest {
     }
 
     function test_RegistryIsAppendOnlyAndImmutableForExistingVerifiers() public {
-        // Governance MUST NOT be able to replace ML-DSA-44, ML-DSA-65, or SLH-DSA-128s guardian verifiers
+        // Governance MUST NOT be able to replace ML-DSA-44, ML-DSA-65, SLH-DSA-128s, or ML-DSA-87 verifiers
         vm.expectRevert(
             abi.encodeWithSelector(QuantumAlgorithmRegistry.AlgorithmAlreadyRegistered.selector, uint8(1))
         );
@@ -328,14 +331,59 @@ contract HybridQuantumVaultTest {
         );
         registry.registerAlgorithm(3, address(0xDEAD), 32, 7856);
 
-        // Governance CAN append a brand-new future slot once, and then it becomes immutable too
-        registry.registerAlgorithm(4, address(0x0103), 897, 666);
-        require(registry.isAlgorithmActive(4), "newly registered slot must be active");
-
         vm.expectRevert(
             abi.encodeWithSelector(QuantumAlgorithmRegistry.AlgorithmAlreadyRegistered.selector, uint8(4))
         );
-        registry.registerAlgorithm(4, address(0xBEEF), 897, 666);
+        registry.registerAlgorithm(4, address(0xDEAD), 2592, 4627);
+
+        // Governance CAN append a brand-new future slot once (e.g. slot 5 = revised Round-3 MAYO-2),
+        // and then it becomes immutable too.
+        registry.registerAlgorithm(5, address(0x0104), 2928, 239);
+        require(registry.isAlgorithmActive(5), "newly registered slot 5 must be active");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(QuantumAlgorithmRegistry.AlgorithmAlreadyRegistered.selector, uint8(5))
+        );
+        registry.registerAlgorithm(5, address(0xBEEF), 2928, 239);
+    }
+
+    function test_MLDSA87_CNSA20_HybridAndPQOnlySpend() public {
+        bytes memory pk = _fakeBytes(2592, 87);
+        bytes memory validSig = _fakeBytes(4627, 88);
+        bytes memory forgedSig = _fakeBytes(4627, 88);
+        forgedSig[forgedSig.length - 1] = 0xFF;
+
+        HybridQuantumVault vault = new HybridQuantumVault{value: 5 ether}(
+            registry, ecOwner, 4, pk, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true, SLH_GUARDIAN_PK, 3 days
+        );
+        require(vault.pqAlgId() == 4 && vault.sstore2PubKeyPtr() != address(0), "ML-DSA-87 SSTORE2 setup failed");
+
+        bytes32 d0 = vault.computeDigest(address(recipient), 1 ether, "", 0);
+        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(ecPriv, d0);
+
+        vm.expectRevert(HybridQuantumVault.InvalidPQSignature.selector);
+        vault.executeSSTORE2PK(address(recipient), 1 ether, "", forgedSig, v0, r0, s0);
+
+        uint256 beforeBal = recipient.received();
+        vault.executeSSTORE2PK(address(recipient), 1 ether, "", validSig, v0, r0, s0);
+        require(recipient.received() == beforeBal + 1 ether && vault.nonce() == 1, "ML-DSA-87 hybrid spend failed");
+
+        bytes32 retDigest = vault.computeRetireClassicalDigest(vault.nonce());
+        (uint8 vr, bytes32 rr, bytes32 sr) = vm.sign(ecPriv, retDigest);
+        vault.retireClassicalAuthority(validSig, vr, rr, sr);
+        require(vault.classicalRetired() && !vault.hybridMode(), "ML-DSA-87 classical retirement failed");
+
+        vault.executeSSTORE2PK(address(recipient), 1 ether, "", validSig, 0, bytes32(0), bytes32(0));
+        require(recipient.received() == beforeBal + 2 ether && vault.nonce() == 3, "ML-DSA-87 PQ-only spend failed");
+    }
+
+    function test_MAYO2_Round3_GasProfile() public {
+        // Revised NIST Round-3 MAYO-2 (2,928 B pk, 239 B sig) registered append-only at slot 5 (0x0104)
+        registry.registerAlgorithm(5, address(0x0104), 2928, 239);
+        _installMock(address(0x0104), 40, 32 + 2928 + 239); // ~12k calibrated verify gas baseline
+        _bench("MAYO-2 R3 [CalldataPK]", 5, 2928, 239, HybridQuantumVault.KeyStorageMode.CalldataHashOnly, true);
+        _bench("MAYO-2 R3 [SSTORE2]   ", 5, 2928, 239, HybridQuantumVault.KeyStorageMode.SSTORE2Code, true);
+        _bench("MAYO-2 R3 [SSTORE2 PQ]", 5, 2928, 239, HybridQuantumVault.KeyStorageMode.SSTORE2Code, false);
     }
 
     function test_CalldataPKVaultSupportsRotationAndGuardianVeto() public {

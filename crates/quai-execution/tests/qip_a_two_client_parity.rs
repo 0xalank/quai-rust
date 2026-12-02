@@ -41,7 +41,7 @@
 //! bit-for-bit equality at every block.
 
 use fips204::{
-    ml_dsa_44,
+    ml_dsa_44, ml_dsa_87,
     traits::{KeyGen, SerDes, Signer},
 };
 use k256::ecdsa::SigningKey;
@@ -79,6 +79,9 @@ const BASE_TIMESTAMP: u64 = 1_740_000_000;
 const COINBASE: Address = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const PRECOMPILE_MLDSA44: Address = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00,
+];
+const PRECOMPILE_MLDSA87: Address = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03,
 ];
 const ONE_QUAI: u128 = 1_000_000_000_000_000_000;
 
@@ -723,11 +726,18 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     let (_recip_a_sk, recipient_a) = grind_local_ecdsa_key(b"qip-a-two-client-recipient-a");
     let (_recip_b_sk, recipient_b) = grind_local_ecdsa_key(b"qip-a-two-client-recipient-b");
     let (_recip_slh_sk, recipient_slh) = grind_local_ecdsa_key(b"qip-a-two-client-recipient-slh");
+    let (_recip_87_sk, recipient_mldsa87) =
+        grind_local_ecdsa_key(b"qip-a-two-client-recipient-mldsa87");
 
     // Deterministic NIST FIPS 204 ML-DSA-44 keypair (1,312 B pk, 2,420 B sig).
     let mldsa_seed = keccak(b"qip-a-two-client-mldsa44-seed");
     let (mldsa_pk, mldsa_sk) = ml_dsa_44::KG::keygen_from_seed(&mldsa_seed);
     let mldsa_pk_bytes = mldsa_pk.into_bytes();
+
+    // Deterministic NIST FIPS 204 ML-DSA-87 keypair (2,592 B pk, 4,627 B sig, CNSA 2.0 Level 5).
+    let mldsa87_seed = keccak(b"qip-20-two-client-mldsa87-seed-v2");
+    let (mldsa87_pk, mldsa87_sk) = ml_dsa_87::KG::keygen_from_seed(&mldsa87_seed);
+    let mldsa87_pk_bytes = mldsa87_pk.into_bytes();
 
     // Deterministic NIST FIPS 205 SLH-DSA-SHAKE-128s keypairs (32 B pk, 7,856 B sig):
     // 1. Guardian / dual-PQ co-signer key
@@ -1164,6 +1174,192 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     );
 
     // =========================================================================
+    // FORK A — BLOCK 9: CNSA 2.0 Level-5 ML-DSA-87 (0x0103) direct call + SSTORE2 vault lifecycle
+    // =========================================================================
+    let probe87_msg = keccak(b"qip-20-mldsa87-cnsa20-direct-probe");
+    let probe87_sig = mldsa87_sk
+        .try_sign_with_seed(&[0u8; 32], &probe87_msg, &[])
+        .unwrap();
+    let mut probe87_input = Vec::with_capacity(32 + 2592 + 4627);
+    probe87_input.extend_from_slice(&probe87_msg);
+    probe87_input.extend_from_slice(&mldsa87_pk_bytes);
+    probe87_input.extend_from_slice(&probe87_sig);
+    assert_eq!(probe87_input.len(), 7251);
+
+    let vault_87_deploy = encode_vault_deploy(
+        &vault_init,
+        registry_addr,
+        owner_addr,
+        4, // ALG_MLDSA_87 (0x0103, CNSA 2.0 Level 5)
+        1, // KeyStorageMode.SSTORE2Code
+        true,
+        slh_guardian_pk,
+        3 * 86_400,
+        &mldsa87_pk_bytes,
+    );
+    let b9a_deploy = execute_block(
+        "fork_a_block_9_mldsa87_cnsa20_probe_and_sstore2_vault_deploy",
+        "fork_a",
+        9,
+        BASE_TIMESTAMP + 9 * 5,
+        &forks,
+        &mut world,
+        &deployer_sk,
+        deployer_addr,
+        &mut deployer_nonce,
+        vec![
+            (
+                "direct_mldsa87_0x0103_call",
+                Some(PRECOMPILE_MLDSA87),
+                0,
+                500_000,
+                probe87_input,
+            ),
+            (
+                "deploy_mldsa87_sstore2_cnsa20_vault",
+                None,
+                4 * ONE_QUAI,
+                10_500_000,
+                vault_87_deploy,
+            ),
+        ],
+    );
+    assert_eq!(b9a_deploy.txs[0].status, 1);
+    assert_eq!(
+        b9a_deploy.txs[0].output, expected_one,
+        "post-activation 0x0103 VERIFY_MLDSA87 must return 0x00..01"
+    );
+    assert_eq!(
+        b9a_deploy.txs[1].status,
+        1,
+        "ML-DSA-87 vault deploy failed: gas_used={} output={}",
+        b9a_deploy.txs[1].gas_used,
+        encode_hex(&b9a_deploy.txs[1].output)
+    );
+    let vault_mldsa87 = b9a_deploy.txs[1]
+        .contract_address
+        .expect("vault ML-DSA-87 contract address");
+
+    // Block 10 (Fork A): Hybrid ML-DSA-87 spend, forged 1-bit-flipped ML-DSA-87 revert,
+    // permanent classical retirement, and PQ-only ML-DSA-87 spend.
+    let ctx10a = block_context(10, BASE_TIMESTAMP + 10 * 5, world.account_count(), &forks);
+    let d87_0: Hash = static_call(
+        &world,
+        &ctx10a,
+        deployer_addr,
+        vault_mldsa87,
+        encode_compute_digest_call(recipient_mldsa87, ONE_QUAI, 0),
+    )
+    .try_into()
+    .unwrap();
+    let (v87_0, r87_0, s87_0) = sign_ecdsa_digest(&owner_sk, &d87_0);
+    let sig87_0 = mldsa87_sk
+        .try_sign_with_seed(&[0u8; 32], &d87_0, &[])
+        .unwrap();
+    let spend87_hybrid = encode_execute_sstore2(recipient_mldsa87, ONE_QUAI, &sig87_0, v87_0, r87_0, s87_0);
+
+    let d87_bad: Hash = static_call(
+        &world,
+        &ctx10a,
+        deployer_addr,
+        vault_mldsa87,
+        encode_compute_digest_call(recipient_mldsa87, ONE_QUAI, 1),
+    )
+    .try_into()
+    .unwrap();
+    let (v87_b, r87_b, s87_b) = sign_ecdsa_digest(&owner_sk, &d87_bad);
+    let mut sig87_forged = mldsa87_sk
+        .try_sign_with_seed(&[0u8; 32], &d87_bad, &[])
+        .unwrap();
+    sig87_forged[128] ^= 0x01;
+    let spend87_forged =
+        encode_execute_sstore2(recipient_mldsa87, ONE_QUAI, &sig87_forged, v87_b, r87_b, s87_b);
+
+    let d87_ret: Hash = static_call(
+        &world,
+        &ctx10a,
+        deployer_addr,
+        vault_mldsa87,
+        encode_compute_retire_digest_call(1),
+    )
+    .try_into()
+    .unwrap();
+    let (v87_r, r87_r, s87_r) = sign_ecdsa_digest(&owner_sk, &d87_ret);
+    let sig87_ret = mldsa87_sk
+        .try_sign_with_seed(&[0u8; 32], &d87_ret, &[])
+        .unwrap();
+    let retire87 = encode_retire_sstore2(&sig87_ret, v87_r, r87_r, s87_r);
+
+    let d87_2: Hash = static_call(
+        &world,
+        &ctx10a,
+        deployer_addr,
+        vault_mldsa87,
+        encode_compute_digest_call(recipient_mldsa87, ONE_QUAI, 2),
+    )
+    .try_into()
+    .unwrap();
+    let sig87_2 = mldsa87_sk
+        .try_sign_with_seed(&[0u8; 32], &d87_2, &[])
+        .unwrap();
+    let spend87_pq_only =
+        encode_execute_sstore2(recipient_mldsa87, ONE_QUAI, &sig87_2, 0, [0; 32], [0; 32]);
+
+    let b10a = execute_block(
+        "fork_a_block_10_mldsa87_hybrid_forged_retire_and_pq_only",
+        "fork_a",
+        10,
+        BASE_TIMESTAMP + 10 * 5,
+        &forks,
+        &mut world,
+        &deployer_sk,
+        deployer_addr,
+        &mut deployer_nonce,
+        vec![
+            (
+                "mldsa87_sstore2_hybrid_spend_1_quai",
+                Some(vault_mldsa87),
+                0,
+                600_000,
+                spend87_hybrid,
+            ),
+            (
+                "mldsa87_sstore2_forged_sig_reverts",
+                Some(vault_mldsa87),
+                0,
+                600_000,
+                spend87_forged,
+            ),
+            (
+                "mldsa87_sstore2_retire_classical",
+                Some(vault_mldsa87),
+                0,
+                600_000,
+                retire87,
+            ),
+            (
+                "mldsa87_sstore2_pq_only_spend_1_quai",
+                Some(vault_mldsa87),
+                0,
+                600_000,
+                spend87_pq_only,
+            ),
+        ],
+    );
+    assert_eq!(b10a.txs[0].status, 1, "ML-DSA-87 hybrid spend must succeed");
+    assert_eq!(b10a.txs[1].status, 0, "forged ML-DSA-87 sig must revert");
+    assert_eq!(b10a.txs[2].status, 1, "ML-DSA-87 classical retirement must succeed");
+    assert_eq!(b10a.txs[3].status, 1, "ML-DSA-87 PQ-only spend must succeed");
+    assert_eq!(
+        world.account(&recipient_mldsa87).unwrap().unwrap().balance,
+        word_u128(2 * ONE_QUAI)
+    );
+    assert_eq!(
+        world.account(&vault_mldsa87).unwrap().unwrap().balance,
+        word_u128(2 * ONE_QUAI)
+    );
+
+    // =========================================================================
     // REORG BACK ACROSS ACTIVATION BOUNDARY (height 8 -> height 4)
     // =========================================================================
     let mut world_b = reorg_anchor_world;
@@ -1461,7 +1657,7 @@ fn qip_a_two_client_activation_and_reorg_parity() {
     );
 
     let fixture = json!({
-        "description": "Deterministic two-client (quai-rust <-> go-quai) QIP-A activation, reorg, dual-PQ (ML-DSA-44+SLH-DSA-128s), and primary SLH-DSA-128s hash-only treasury parity fixture",
+        "description": "Deterministic two-client (quai-rust <-> go-quai) QIP-20 activation, reorg, dual-PQ (ML-DSA-44+SLH-DSA-128s), CNSA 2.0 ML-DSA-87 (0x0103), and primary SLH-DSA-128s hash-only treasury parity fixture",
         "chain_id": CHAIN_ID,
         "location": [LOCATION[0], LOCATION[1]],
         "activation_height": ACTIVATION_HEIGHT,
@@ -1478,9 +1674,11 @@ fn qip_a_two_client_activation_and_reorg_parity() {
         "addresses": {
             "registry": encode_hex(&registry_addr),
             "vault_a_sstore2": encode_hex(&vault_a),
+            "vault_mldsa87_sstore2": encode_hex(&vault_mldsa87),
             "vault_b_calldata_pk": encode_hex(&vault_b),
             "vault_slh_primary": encode_hex(&vault_slh),
             "recipient_a": encode_hex(&recipient_a),
+            "recipient_mldsa87": encode_hex(&recipient_mldsa87),
             "recipient_b": encode_hex(&recipient_b),
             "recipient_slh": encode_hex(&recipient_slh),
         },
@@ -1488,7 +1686,14 @@ fn qip_a_two_client_activation_and_reorg_parity() {
         "reorg_anchor_height": 4,
         "reorg_anchor_evm_root": encode_hex(&reorg_anchor_root),
         "reorg_anchor_state_size": b4.post_state_size,
-        "fork_a": [block_to_json(&b5a), block_to_json(&b6a), block_to_json(&b7a), block_to_json(&b8a)],
+        "fork_a": [
+            block_to_json(&b5a),
+            block_to_json(&b6a),
+            block_to_json(&b7a),
+            block_to_json(&b8a),
+            block_to_json(&b9a_deploy),
+            block_to_json(&b10a),
+        ],
         "fork_b": [block_to_json(&b5b_deploy), block_to_json(&b6b), block_to_json(&b7b_deploy), block_to_json(&b8b)],
     });
 
@@ -1505,8 +1710,8 @@ fn qip_a_two_client_activation_and_reorg_parity() {
         );
     }
 
-    println!("=== QIP-A Two-Client Activation & Reorg Summary (quai-rust) ===");
-    for b in [&b3, &b4, &b5a, &b6a, &b7a, &b8a, &b5b_deploy, &b6b, &b7b_deploy, &b8b] {
+    println!("=== QIP-20 Two-Client Activation & Reorg Summary (quai-rust) ===");
+    for b in [&b3, &b4, &b5a, &b6a, &b7a, &b8a, &b9a_deploy, &b10a, &b5b_deploy, &b6b, &b7b_deploy, &b8b] {
         println!(
             "  [{:6}] height={} pq_active={:<5} evm_root={} receipt_root={} state_size={}",
             b.fork,

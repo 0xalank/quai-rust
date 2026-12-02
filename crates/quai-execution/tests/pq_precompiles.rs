@@ -1,19 +1,19 @@
-//! QIP-A post-quantum EVM precompile tests & deterministic cross-client test
+//! QIP-20 post-quantum EVM precompile tests & deterministic cross-client test
 //! vectors (`0x0100 VERIFY_MLDSA44`, `0x0101 VERIFY_MLDSA65`,
-//! `0x0102 VERIFY_SLHDSA128S`).
+//! `0x0102 VERIFY_SLHDSA128S`, `0x0103 VERIFY_MLDSA87`).
 //!
 //! Run with `REGEN_PQ_VECTORS=1 cargo test -p quai-execution --test pq_precompiles`
 //! to regenerate `fixtures/protocol/pq_precompiles.json`.
 use fips204::{
-    ml_dsa_44, ml_dsa_65,
+    ml_dsa_44, ml_dsa_65, ml_dsa_87,
     traits::{KeyGen, SerDes, Signer},
 };
 use quai_execution::evm::{
     calls::{execute_call_with_env, Environment},
     precompile::{
-        self, GAS_VERIFY_MLDSA44, GAS_VERIFY_MLDSA65, GAS_VERIFY_SLHDSA128S, ID_VERIFY_MLDSA44,
-        ID_VERIFY_MLDSA65, ID_VERIFY_SLHDSA128S, MLDSA44_INPUT_LEN, MLDSA65_INPUT_LEN,
-        SLHDSA128S_INPUT_LEN,
+        self, GAS_VERIFY_MLDSA44, GAS_VERIFY_MLDSA65, GAS_VERIFY_MLDSA87, GAS_VERIFY_SLHDSA128S,
+        ID_VERIFY_MLDSA44, ID_VERIFY_MLDSA65, ID_VERIFY_MLDSA87, ID_VERIFY_SLHDSA128S,
+        MLDSA44_INPUT_LEN, MLDSA65_INPUT_LEN, MLDSA87_INPUT_LEN, SLHDSA128S_INPUT_LEN,
     },
     state::{Account, World},
     word::Word,
@@ -185,13 +185,59 @@ fn build_vectors() -> Value {
         );
     }
 
+    // 4. ML-DSA-87 (0x0103, CNSA 2.0 Level 5, 24,000 gas)
+    {
+        let msg87 = keccak(b"quai-qip-20-vector-mldsa87-v1");
+        let xi = keccak(b"quai-qip-20-seed-mldsa87-01");
+        let (pk, sk) = ml_dsa_87::KG::keygen_from_seed(&xi);
+        let pk_bytes = pk.into_bytes();
+        let sig_bytes = sk
+            .try_sign_with_seed(&[0u8; 32], &msg87, &[])
+            .expect("deterministic mldsa87 sign");
+
+        let mut valid_in = Vec::with_capacity(MLDSA87_INPUT_LEN);
+        valid_in.extend_from_slice(&msg87);
+        valid_in.extend_from_slice(&pk_bytes);
+        valid_in.extend_from_slice(&sig_bytes);
+        assert_eq!(valid_in.len(), MLDSA87_INPUT_LEN);
+
+        let mut bad_sig = valid_in.clone();
+        let last = bad_sig.len() - 1;
+        bad_sig[last] ^= 0x01;
+
+        let mut bad_msg = valid_in.clone();
+        bad_msg[0] ^= 0x80;
+
+        let mut bad_pk = valid_in.clone();
+        bad_pk[32] ^= 0x01;
+
+        let short_in = valid_in[..valid_in.len() - 1].to_vec();
+        let mut long_in = valid_in.clone();
+        long_in.push(0x00);
+
+        push_cases(
+            &mut rows,
+            "VERIFY_MLDSA87",
+            ID_VERIFY_MLDSA87,
+            "0x0000000000000000000000000000000000000103",
+            GAS_VERIFY_MLDSA87,
+            &valid_in,
+            &bad_sig,
+            &bad_msg,
+            &bad_pk,
+            &short_in,
+            &long_in,
+        );
+    }
+
     json!({
-        "spec": "QIP-A",
-        "version": 1,
+        "spec": "QIP-20",
+        "version": 2,
         "precompiles": [
             { "name": "VERIFY_MLDSA44", "id": ID_VERIFY_MLDSA44, "address": "0x0000000000000000000000000000000000000100", "gas": GAS_VERIFY_MLDSA44, "input_bytes": MLDSA44_INPUT_LEN },
             { "name": "VERIFY_MLDSA65", "id": ID_VERIFY_MLDSA65, "address": "0x0000000000000000000000000000000000000101", "gas": GAS_VERIFY_MLDSA65, "input_bytes": MLDSA65_INPUT_LEN },
-            { "name": "VERIFY_SLHDSA128S", "id": ID_VERIFY_SLHDSA128S, "address": "0x0000000000000000000000000000000000000102", "gas": GAS_VERIFY_SLHDSA128S, "input_bytes": SLHDSA128S_INPUT_LEN }
+            { "name": "VERIFY_SLHDSA128S", "id": ID_VERIFY_SLHDSA128S, "address": "0x0000000000000000000000000000000000000102", "gas": GAS_VERIFY_SLHDSA128S, "input_bytes": SLHDSA128S_INPUT_LEN },
+            { "name": "VERIFY_MLDSA87", "id": ID_VERIFY_MLDSA87, "address": "0x0000000000000000000000000000000000000103", "gas": GAS_VERIFY_MLDSA87, "input_bytes": MLDSA87_INPUT_LEN }
         ],
         "vectors": rows
     })
@@ -259,7 +305,7 @@ fn pq_precompile_vectors_match_fixture() {
     );
 
     let vectors = fixture["vectors"].as_array().unwrap();
-    assert_eq!(vectors.len(), 27);
+    assert_eq!(vectors.len(), 36);
     for v in vectors {
         let id = v["precompile_id"].as_u64().unwrap() as u16;
         let input = decode_hex(v["input"].as_str().unwrap()).unwrap();

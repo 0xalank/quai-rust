@@ -265,7 +265,6 @@ fn live_local_node_deploys_and_spends_sstore2_hybrid_quantum_vault_over_rpc() {
     let mldsa_seed = keccak(b"quai-pq-e2e-mldsa44-owner-seed");
     let (mldsa_pk, mldsa_sk) = ml_dsa_44::KG::keygen_from_seed(&mldsa_seed);
     let mldsa_pk_bytes = mldsa_pk.into_bytes();
-    let slh_guardian_pk = keccak(b"quai-pq-e2e-slh-guardian-pk");
 
     // Boot REAL `quai-node run --network local` binary
     let port = free_port();
@@ -375,17 +374,43 @@ fn live_local_node_deploys_and_spends_sstore2_hybrid_quantum_vault_over_rpc() {
     // TX 2: Deploy HybridQuantumVault (SSTORE2 ML-DSA-44 + 3d SLH-DSA guardian)
     //       funded with 5 QUAI over live JSON-RPC
     // =========================================================================
-    let mut vault_deploy_data = vault_init;
-    // constructor(registry, ecOwner, pqAlgId, bytes pqPubKey, mode, hybridMode, slhGuardianPubKey, recoveryDelay)
-    vault_deploy_data.extend_from_slice(&abi_word_addr(registry_addr));
-    vault_deploy_data.extend_from_slice(&abi_word_addr(owner_addr));
-    vault_deploy_data.extend_from_slice(&abi_word_u64(1)); // ALG_MLDSA_44
-    vault_deploy_data.extend_from_slice(&abi_word_u64(8 * 32)); // offset to bytes pqPubKey
-    vault_deploy_data.extend_from_slice(&abi_word_u64(1)); // KeyStorageMode.SSTORE2Code
-    vault_deploy_data.extend_from_slice(&abi_word_u64(1)); // hybridMode = true
-    vault_deploy_data.extend_from_slice(&slh_guardian_pk);
-    vault_deploy_data.extend_from_slice(&abi_word_u64(3 * 86_400)); // 3 days
-    vault_deploy_data.extend_from_slice(&abi_bytes_tail(&mldsa_pk_bytes));
+    // Choose a deterministic guardian key commitment whose CREATE initcode grinds cleanly
+    // into Cyprus-1 [0, 0] within the pre-MaxGrindIncrease 1,000-attempt limit.
+    let mut vault_deploy_data = Vec::new();
+    for ctr in 0u64..100 {
+        let mut seed = b"quai-pq-e2e-slh-guardian-pk-".to_vec();
+        seed.extend_from_slice(&ctr.to_be_bytes());
+        let candidate_guardian = keccak(&seed);
+        let mut candidate = vault_init.clone();
+        // constructor(registry, ecOwner, pqAlgId, bytes pqPubKey, mode, hybridMode, slhGuardianPubKey, recoveryDelay)
+        candidate.extend_from_slice(&abi_word_addr(registry_addr));
+        candidate.extend_from_slice(&abi_word_addr(owner_addr));
+        candidate.extend_from_slice(&abi_word_u64(1)); // ALG_MLDSA_44
+        candidate.extend_from_slice(&abi_word_u64(8 * 32)); // offset to bytes pqPubKey
+        candidate.extend_from_slice(&abi_word_u64(1)); // KeyStorageMode.SSTORE2Code
+        candidate.extend_from_slice(&abi_word_u64(1)); // hybridMode = true
+        candidate.extend_from_slice(&candidate_guardian);
+        candidate.extend_from_slice(&abi_word_u64(3 * 86_400)); // 3 days
+        candidate.extend_from_slice(&abi_bytes_tail(&mldsa_pk_bytes));
+        if quai_execution::evm::calls::creation_address(
+            deployer_addr,
+            1,
+            &candidate,
+            None,
+            2,
+            [0, 0],
+            6_000_000,
+        )
+        .is_ok()
+        {
+            vault_deploy_data = candidate;
+            break;
+        }
+    }
+    assert!(
+        !vault_deploy_data.is_empty(),
+        "failed to find Cyprus-1 grindable vault initcode"
+    );
 
     let vault_funding = 5 * one_quai;
     let vault_al_resp = rpc

@@ -2,24 +2,25 @@
 pragma solidity ^0.8.26;
 
 /// @title QuantumAlgorithmRegistry
-/// @notice EIP-7932-style post-quantum signature algorithm registry for Quai EVM (QIP-A).
-///         Maps standardized algorithm IDs to native QIP-A precompile addresses so
+/// @notice EIP-7932-style post-quantum signature algorithm registry for Quai EVM (QIP-20).
+///         Maps standardized algorithm IDs to native QIP-20 precompile addresses so
 ///         Quantum Vaults and smart accounts gain crypto-agility without redeployment.
 /// @dev    Custody trust model:
-///           - Core QIP-A precompile bindings (1..=3) are written once in the constructor
-///             and are PERMANENTLY IMMUTABLE.
+///           - Core QIP-20 precompile bindings (1..=4: ML-DSA-44, ML-DSA-65, SLH-DSA-128s,
+///             ML-DSA-87 CNSA 2.0) are written once in the constructor and are PERMANENTLY IMMUTABLE.
 ///           - Governance is strictly append-only (`registerAlgorithm`): it may register
-///             new future algorithm IDs (4+) once their L1 precompile activates, and may
+///             new future algorithm IDs (5+) once their L1 precompile activates, and may
 ///             renounce governance (`transferGovernance(address(0))`), but can NEVER
 ///             overwrite, redirect, or disable any already-registered verifier (neither
 ///             owner spending verifiers nor the SLH-DSA-128s cold guardian verifier).
 contract QuantumAlgorithmRegistry {
     uint8 public constant ALG_MLDSA_44    = 1; // NIST FIPS 204 Level 2
     uint8 public constant ALG_MLDSA_65    = 2; // NIST FIPS 204 Level 3
-    uint8 public constant ALG_SLHDSA_128S = 3; // NIST FIPS 205 Hash-only Cold Guardian
-    uint8 public constant ALG_FNDSA_512   = 4; // Reserved (NIST FIPS 206 Draft)
-    uint8 public constant ALG_MAYO_2      = 5; // Reserved (NIST Round 3)
+    uint8 public constant ALG_SLHDSA_128S = 3; // NIST FIPS 205 Hash-only Cold Guardian & Primary
+    uint8 public constant ALG_MLDSA_87    = 4; // NIST FIPS 204 Level 5 (CNSA 2.0)
+    uint8 public constant ALG_MAYO_2      = 5; // Reserved (NIST Round 3 — revised 2928 B / 239 B)
     uint8 public constant ALG_SQISIGN_L1  = 6; // Reserved (NIST Round 3)
+    uint8 public constant ALG_FNDSA_512   = 7; // Reserved (NIST FIPS 206 Draft)
 
     struct AlgConfig {
         address precompile;
@@ -56,6 +57,7 @@ contract QuantumAlgorithmRegistry {
         _registerAlgorithm(ALG_MLDSA_44,    address(0x0100), 1312, 2420);
         _registerAlgorithm(ALG_MLDSA_65,    address(0x0101), 1952, 3309);
         _registerAlgorithm(ALG_SLHDSA_128S, address(0x0102),   32, 7856);
+        _registerAlgorithm(ALG_MLDSA_87,    address(0x0103), 2592, 4627);
     }
 
     /// @notice Append-only registration of a NEW future PQ verification precompile slot.

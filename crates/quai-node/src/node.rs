@@ -310,6 +310,13 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         config.slice = o.slice;
         config.relay_server = o.p2p_relay_service;
         config.publish = o.p2p_publish || o.miner.enabled || o.stratum.enabled;
+        if local_standalone && o.p2p_publish {
+            if let Ok(addr) = "/ip4/127.0.0.1/tcp/0".parse() {
+                config.listen = vec![addr];
+            }
+            config.serve = true;
+            config.genesis_check = false;
+        }
         let key = load_or_create_p2p_key(&o.datadir, log)?;
         Arc::new(PublicNode::launch(config, key).map_err(|e| format!("p2p: {e}"))?)
     };

@@ -3,8 +3,8 @@
 | Field | Value |
 | :--- | :--- |
 | **QIP** | QIP-20 *(formal draft in `qips/qip-0020.md`; formerly working alias QIP-A)* |
-| **Title** | Post-Quantum Signature Verification Precompiles (`ML-DSA-44`, `ML-DSA-65`, `SLH-DSA-128s`) and Hardened Hybrid / Dual-PQ Quantum Vaults |
-| **Status** | Draft / Verified Two-Client Parity (`quai-rust` ↔ `go-quai`) |
+| **Title** | Post-Quantum Signature Verification Precompiles (`ML-DSA-44`, `ML-DSA-65`, `SLH-DSA-128s`, `ML-DSA-87`) and Hardened Hybrid / Dual-PQ Quantum Vaults |
+| **Status** | Draft / Verified Two-Client Parity & Live P2P Soak (`quai-rust` ↔ `go-quai`) |
 | **Type** | Standards Track — Core (EVM Precompiles) |
 | **Created** | 2026-11-28 *(numbered QIP-20 on 2026-12-02)* |
 | **Requires** | None (strictly additive, fork-gated; 100% `colosseum` mainnet parity prior to activation) |
@@ -13,11 +13,12 @@
 
 ## 1. Abstract
 
-QIP-20 introduces three pure-cryptography, 100% stateless NIST-standardized post-quantum signature verification precompiles into the Quai EVM:
+QIP-20 introduces four pure-cryptography, 100% stateless NIST-standardized post-quantum signature verification precompiles into the Quai EVM:
 
 - **`0x0100` — `VERIFY_MLDSA44`** (NIST FIPS 204 `ML-DSA-44`, fixed cost **12,000 gas**)
 - **`0x0101` — `VERIFY_MLDSA65`** (NIST FIPS 204 `ML-DSA-65`, fixed cost **18,000 gas**)
 - **`0x0102` — `VERIFY_SLHDSA128S`** (NIST FIPS 205 `SLH-DSA-SHAKE-128s`, fixed cost **85,000 gas**)
+- **`0x0103` — `VERIFY_MLDSA87`** (NIST FIPS 204 `ML-DSA-87`, CNSA 2.0 Level 5, fixed cost **24,000 gas**)
 
 Alongside these precompiles, QIP-20 specifies a canonical smart-contract custody kit (`QuantumAlgorithmRegistry` with append-only immutable slots, `HybridQuantumVault` supporting `SSTORE2` and `CalldataHashOnly` modes, primary hash-based `SLH-DSA-128s` spending, opt-in dual-PQ `ML-DSA + SLH-DSA-128s` threshold/AND-gate spending, one-way permanent classical ECDSA retirement, and a 3-day timelocked `SLH-DSA-128s` cold guardian, plus deterministic `CREATE2` `VaultFactory`). Together, they enable immediate institutional and user post-quantum custody on Quai EVM with zero consensus-layer PoEM rewrite and verified bit-for-bit cross-client determinism between `quai-rust` and `go-quai`.
 
@@ -49,7 +50,7 @@ Quantum migration does not face a single cliff; it faces **two separate deadline
 
 Activation is controlled **exclusively** by the chain schedule (`ForkSchedule.pq_precompiles` in `quai-rust`, `ChainConfig.PQPrecompilesBlock` in `go-quai`, zone block height):
 
-- On `colosseum` (mainnet) and existing testnets (`garden`, `orchard`, `lighthouse`), `pq_precompiles = u64::MAX` / `nil` (disabled). Before activation, calls to `0x0100..=0x0102` execute as ordinary empty accounts with zero behavioral change to historical replay, gas accounting, or access lists.
+- On `colosseum` (mainnet) and existing testnets (`garden`, `orchard`, `lighthouse`), `pq_precompiles = u64::MAX` / `nil` (disabled). Before activation, calls to `0x0100..=0x0103` execute as ordinary empty accounts with zero behavioral change to historical replay, gas accounting, or access lists.
 - On `--network local` / private devnets, activation is configured strictly via the chain schedule (e.g., `0` or an explicit private activation height). No compile-time Cargo feature or build flag may override the chain schedule.
 
 ### 3.2 Precompile Addresses & Quai Shard Translation
@@ -59,21 +60,23 @@ Activation is controlled **exclusively** by the chain schedule (`ForkSchedule.pq
 | `VERIFY_MLDSA44` | `0x0000000000000000000000000000000000000100` | `0x<rz>000000000000000000000000000000000100` | NIST FIPS 204 (`ML-DSA-44`) | `12,000` |
 | `VERIFY_MLDSA65` | `0x0000000000000000000000000000000000000101` | `0x<rz>000000000000000000000000000000000101` | NIST FIPS 204 (`ML-DSA-65`) | `18,000` |
 | `VERIFY_SLHDSA128S` | `0x0000000000000000000000000000000000000102` | `0x<rz>000000000000000000000000000000000102` | NIST FIPS 205 (`SLH-DSA-SHAKE-128s`) | `85,000` |
+| `VERIFY_MLDSA87` | `0x0000000000000000000000000000000000000103` | `0x<rz>000000000000000000000000000000000103` | NIST FIPS 204 (`ML-DSA-87`, CNSA 2.0) | `24,000` |
 
 **Quai Shard Translation Rule:** Consistent with `go-quai`'s `EVM.precompile` (`core/vm/evm.go`) and `StateDB.PrepareAccessList`:
-1. Any 20-byte address `a` satisfying `a[1..18] == [0; 17]`, `a[18] == 0x01`, and `a[19] <= 0x02` translates to the active zone's prefix `a[0] = (region << 4) | zone` when `pq_precompiles` is active.
+1. Any 20-byte address `a` satisfying `a[1..18] == [0; 17]`, `a[18] == 0x01`, and `a[19] <= 0x03` translates to the active zone's prefix `a[0] = (region << 4) | zone` when `pq_precompiles` is active.
 2. Note that `a[1] == 0x00`, preserving Quai's ledger bit (`bit 7 == 0` for Quai EVM, never colliding with Qi ledger addresses where `a[1] & 0x80 != 0`).
-3. Both the canonical `0x00..010N` and zone-prefixed `<prefix>..010N` forms are pre-warmed in `PrepareAccessList` (6 addresses added to the warm set when active) and excluded from `quai_createAccessList` traces.
+3. Both the canonical `0x00..010N` and zone-prefixed `<prefix>..010N` forms are pre-warmed in `PrepareAccessList` (8 addresses added to the warm set, 26 active precompile forms total when active) and excluded from `quai_createAccessList` traces.
 
 ### 3.3 Input/Output ABI & Cryptographic Semantics
 
-All three precompiles follow an EIP-8051-compatible tightly packed input layout (`msg32 || pk || sig`) and pure-mode NIST verification with an **empty context string (`ctx = ""`)**:
+All four precompiles follow an EIP-8051-compatible tightly packed input layout (`msg32 || pk || sig`) and pure-mode NIST verification with an **empty context string (`ctx = ""`)**:
 
 | Precompile | `msg` (B) | `pk` (B) | `sig` (B) | Exact Input Length (B) | Verification Call |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | `0x0100 VERIFY_MLDSA44` | 32 | 1,312 | 2,420 | **3,764** | FIPS 204 `ML-DSA.Verify(pk, msg, sig, ctx="")` |
 | `0x0101 VERIFY_MLDSA65` | 32 | 1,952 | 3,309 | **5,293** | FIPS 204 `ML-DSA.Verify(pk, msg, sig, ctx="")` |
 | `0x0102 VERIFY_SLHDSA128S` | 32 | 32 | 7,856 | **7,920** | FIPS 205 `slh_verify(msg, sig, ctx="", pk)` (`SLH-DSA-SHAKE-128s`) |
+| `0x0103 VERIFY_MLDSA87` | 32 | 2,592 | 4,627 | **7,251** | FIPS 204 `ML-DSA.Verify(pk, msg, sig, ctx="")` |
 
 **Execution & Return Rules:**
 1. **Gas Check First:** If `supplied_gas < required_gas`, execution halts immediately with `OutOfGas`, consuming all supplied gas and returning empty output.
@@ -86,15 +89,17 @@ All three precompiles follow an EIP-8051-compatible tightly packed input layout 
 
 Empirical single-core median verification latency on reference Apple M1 Pro hardware (`darwin/arm64`) against `ECRECOVER` (`0x01`, 3,000 gas):
 
-| Precompile / Candidate | Signature Size | Pure Rust Verify | Pure Go Verify | Ratio vs. Go `ecrecover` | Fixed Gas |
+| Precompile / Candidate | Signature Size | Pure Rust / C Verify | Pure Go Verify | Ratio vs. Go `ecrecover` | Fixed Gas |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `0x01 ECRECOVER` | 65 B | 72.5 µs | 177.8 µs | 1.00× | `3,000` |
 | `0x0100 VERIFY_MLDSA44` | 2,420 B | 73.8 µs | 76.1 µs | 0.43× | **`12,000`** |
 | `0x0101 VERIFY_MLDSA65` | 3,309 B | 117.6 µs | 133.5 µs | 0.75× | **`18,000`** |
 | `0x0102 VERIFY_SLHDSA128S` | 7,856 B | 714.4 µs | 1,085.4 µs | 6.10× | **`85,000`** |
+| `0x0103 VERIFY_MLDSA87` | 4,627 B | ~160 µs | 210.7 µs | 1.19× | **`24,000`** |
+| *Ref (future): `MAYO-2` Round-3* | *239 B* | *42.0 µs (NEON) / 624 µs (opt C)* | — | *0.24× (NEON)* | *(unstandardized; `99.9k` SSTORE2 hybrid / `96.4k` PQ-only total tx gas)* |
 | *Ref (future): `SQIsign-L1`* | *200 B* | *5,010 µs* | — | *~68× slower than ML-DSA-44* | *(unstandardized)* |
 
-The fixed gas constants (`12,000 / 18,000 / 85,000`) incorporate a conservative DoS safety factor (~4–9× headroom over raw CPU time relative to CGO `secp256k1`) so a 50M-gas block filled purely with PQ precompile calls stays safely inside PoEM's 200 ms verification budget on commodity nodes. Any future compact candidate (such as `SQIsign` or `FN-DSA` / `MAYO`) must be priced strictly on both calldata/witness bytes and worst-case verification CPU time.
+The fixed gas constants (`12,000 / 18,000 / 85,000 / 24,000`) incorporate a conservative DoS safety factor (~4–9× headroom over raw CPU time relative to CGO `secp256k1`) so a 50M-gas block filled purely with PQ precompile calls stays safely inside PoEM's 200 ms verification budget on commodity nodes. Any future compact candidate (such as `MAYO-2` or `SQIsign`) must be priced strictly on both calldata/witness bytes and worst-case verification CPU time.
 
 ---
 
@@ -102,10 +107,10 @@ The fixed gas constants (`12,000 / 18,000 / 85,000`) incorporate a conservative 
 
 QIP-20 ships a hardened Solidity reference kit compiled with `solc 0.8.26`, `evm_version = "paris"` (compatible both pre- and post-`MaxCodeSizeForkHeight`), `optimizer_runs = 200`, `--via-ir`:
 
-1. **`QuantumAlgorithmRegistry.sol`**: Maps core algorithm IDs (`1 = ML-DSA-44`, `2 = ML-DSA-65`, `3 = SLH-DSA-128s`) to QIP-20 precompiles with strict byte-length enforcement. **Custody Trust Model**: all registered entries (including core slots `1..=3` and the `SLH-DSA-128s` verifier) are **permanently immutable once registered**; governance is strictly append-only (`registerAlgorithm` for new future IDs `4+` only, plus optional permanent governance renunciation) and can never overwrite, redirect, or disable an existing verifier.
+1. **`QuantumAlgorithmRegistry.sol`**: Maps core algorithm IDs (`1 = ML-DSA-44`, `2 = ML-DSA-65`, `3 = SLH-DSA-128s`, `4 = ML-DSA-87` CNSA 2.0) to QIP-20 precompiles with strict byte-length enforcement. **Custody Trust Model**: all registered entries (including core slots `1..=4` and the `SLH-DSA-128s` verifier) are **permanently immutable once registered**; governance is strictly append-only (`registerAlgorithm` for new future IDs `5+` only, plus optional permanent governance renunciation) and can never overwrite, redirect, or disable an existing verifier.
 2. **`HybridQuantumVault.sol`**:
    - Stores PQ public keys in `STOP`-prefixed `SSTORE2` runtime bytecode (`EXTCODECOPY`), or supports `CalldataHashOnly` mode, always verified against the vault's 32-byte `pqPubKeyHash`.
-   - Supports **primary hash-based `SLH-DSA-128s` spending** (`pqAlgId = 3`, zero lattice dependence) in addition to `ML-DSA-44` (`1`) and `ML-DSA-65` (`2`).
+   - Supports **primary hash-based `SLH-DSA-128s` spending** (`pqAlgId = 3`, zero lattice dependence) and **CNSA 2.0 Level-5 `ML-DSA-87` (`pqAlgId = 4`)** in addition to `ML-DSA-44` (`1`) and `ML-DSA-65` (`2`).
    - Supports an opt-in **dual-PQ AND-gate spending policy** (`configureDualPqPolicy` / `configureDualPqPolicyCalldataPK`, `executeDualPQSSTORE2PK` / `executeDualPQCalldataPK`):
      - Policy changes require **both** primary owner auth and a live `SLH-DSA-128s` guardian signature (proving the cold key works before locking funds and preventing a compromised primary lattice key from weakening the policy).
      - When `dualPqEnabled` is true, any spend with `value >= dualPqThresholdWei || data.length > 0` (or *every* spend when `dualPqThresholdWei == 0`) reverts single-PQ `executeSSTORE2PK` / `executeCalldataPK` (`DualPQRequired`) and requires domain-separated `EXEC_DUAL_PQ_DOMAIN` co-signatures from both the primary PQ key and `slhGuardianPubKey`. Unilateral single-PQ `rotateOwnerKeys*` is likewise blocked (`DualPQRequired`) while dual-PQ protection is active.
@@ -116,10 +121,11 @@ QIP-20 ships a hardened Solidity reference kit compiled with `solc 0.8.26`, `evm
 
 ---
 
-## 5. Cross-Client Test Vectors & Two-Client Reorg Parity
+## 5. Cross-Client Test Vectors, Reorg Parity & Live P2P Soak
 
-1. **Precompile Unit Vectors (`fixtures/protocol/pq_precompiles.json`)**: 27 deterministic vectors (9 per precompile covering `valid`, `valid_exact_gas`, `invalid_sig`, `invalid_msg`, `invalid_pk`, `bad_len_short`, `bad_len_long`, `bad_len_empty`, and `oog`), verified identically in `quai-rust` (`fips204` + `slh-dsa`) and `go-quai` (`core/vm/contracts_pq_test.go`, `cloudflare/circl`).
-2. **Two-Client Activation & Reorg Fixture (`fixtures/protocol/qip_a_two_client_reorg.json`)**: Replays identical raw protobuf transactions through both `quai-rust` (`crates/quai-execution/tests/qip_a_two_client_parity.rs`) and `go-quai` (`core/qip_a_two_client_parity_test.go`) across pre-activation (H=3–4), activation (H=5), SSTORE2 hybrid + forged revert + permanent classical retirement + dual-PQ `ML-DSA-44 + SLH-DSA-128s` policy/spend (Fork A H=5–8), reorg across activation boundary (`H=8 -> H=4`), and CalldataPK + primary hash-only `SLH-DSA-128s` treasury spends (Fork B H=5'–8'), asserting bit-for-bit equality on `status`, `gas_used`, typed `receipt_rlp`, `receipt_root`, and MPT `evm_root`.
+1. **Precompile Unit Vectors (`fixtures/protocol/pq_precompiles.json`)**: 36 deterministic vectors (9 per precompile across `0x0100..=0x0103`), verified identically in `quai-rust` (`fips204` + `slh-dsa`) and `go-quai` (`core/vm/contracts_pq_test.go`, `cloudflare/circl`).
+2. **Two-Client Activation & Reorg Fixture (`fixtures/protocol/qip_a_two_client_reorg.json`)**: Replays identical raw protobuf transactions through both `quai-rust` (`crates/quai-execution/tests/qip_a_two_client_parity.rs`) and `go-quai` (`core/qip_a_two_client_parity_test.go`) across 12 blocks and 24 transactions — pre-activation (H=3–4), activation (H=5), SSTORE2 `ML-DSA-44` + forged revert + retirement + Dual-PQ `ML-DSA-44 + SLH-DSA-128s` + CNSA 2.0 `ML-DSA-87` (`0x0103`) lifecycle (Fork A H=5–10), reorg across activation boundary (`H=10 -> H=4`), and CalldataPK + primary hash-only `SLH-DSA-128s` treasury spends (Fork B H=5'–8'), asserting bit-for-bit equality on `status`, `gas_used`, typed `receipt_rlp`, `receipt_root`, and MPT `evm_root`.
+3. **Live Two-Client P2P Devnet Soak (`go-quai` ↔ `quai-rust` over `/quai/1.0.0` libp2p)**: 3 live OS processes (`quai-node` A, competing `quai-node` B, and live `go-quai` libp2p + EVM + RPC validator peering over TCP+Noise+Yamux `/quai/1.0.0`, verified via `admin_peers`) synced **59 live blocks & 58 signed PQ transactions** across all four precompiles (`0x0100..=0x0103`) plus a live competing-fork reorg (`height 31 > height 29`) with **0 divergences** across `blockHash`, `evmRoot`, `receiptsRoot`, receipts, and live JSON-RPC balances.
 
 ---
 

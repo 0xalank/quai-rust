@@ -137,11 +137,16 @@ pub struct ServerIdentity {
 }
 
 impl ServerIdentity {
-    /// Generate a fresh OS-random `ML-DSA-44` server identity.
-    pub fn generate() -> Self {
+    /// Generate a fresh OS-random 32-byte seed suitable for persistent storage.
+    pub fn generate_seed() -> [u8; 32] {
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
-        Self::from_seed(seed)
+        seed
+    }
+
+    /// Generate a fresh OS-random `ML-DSA-44` server identity.
+    pub fn generate() -> Self {
+        Self::from_seed(Self::generate_seed())
     }
 
     /// Derive a deterministic `ML-DSA-44` server identity from a 32-byte seed.

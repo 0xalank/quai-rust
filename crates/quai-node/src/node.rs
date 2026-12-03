@@ -557,6 +557,27 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             chain.location(),
         )));
     }
+    // Resolve persistent PQ Stratum ML-DSA-44 pool identity before admin_nodeInfo & Stratum start
+    // so miners can pin a stable pool key across restarts and discover it via admin_nodeInfo.
+    let mut resolved_stratum = o.stratum.clone();
+    if resolved_stratum.enabled
+        && resolved_stratum.pq_kawpow_addr.is_some()
+        && resolved_stratum.pq_identity_seed.is_none()
+    {
+        resolved_stratum.pq_identity_seed = Some(crate::stratum::load_or_create_pq_identity_seed(
+            &o.datadir,
+            resolved_stratum.pq_identity_file.as_deref(),
+            log,
+        )?);
+    }
+    let pq_bound_addr: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(
+        resolved_stratum.pq_kawpow_addr.clone(),
+    ));
+    let pq_server_pk_hex = resolved_stratum.pq_identity_seed.map(|seed| {
+        let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
+        quai_primitives::encode_hex(&id.public_key_bytes())
+    });
+
     // net_peerCount, admin_nodeInfo, admin_peers and eth_syncing read live node state.
     if let Some((_, live)) = &live_view {
         {
@@ -612,7 +633,9 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             }
             .to_string();
             let coinbase_hex = o.miner.coinbase.map(|c| quai_primitives::encode_hex(&c));
-            let stratum_cfg = o.stratum.clone();
+            let stratum_cfg = resolved_stratum.clone();
+            let pq_bound_addr_c = pq_bound_addr.clone();
+            let pq_server_pk_hex_c = pq_server_pk_hex.clone();
             let prune_blocks = o.prune_blocks;
             let p2p_publish = o.p2p_publish || mining_enabled;
             let p2p_relay_service = o.p2p_relay_service;
@@ -669,6 +692,8 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                             "shaAddr": stratum_cfg.sha_addr,
                             "scryptAddr": stratum_cfg.scrypt_addr,
                             "kawpowAddr": stratum_cfg.kawpow_addr,
+                            "pqKawpowAddr": pq_bound_addr_c.lock().ok().and_then(|g| g.clone()),
+                            "pqServerPubKey": pq_server_pk_hex_c,
                             "apiAddr": stratum_cfg.api_addr,
                         },
                     },
@@ -775,12 +800,18 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             }
         }
     }
-    let _stratum_handle = if o.stratum.enabled {
+    let _stratum_handle = if resolved_stratum.enabled {
         let Some(m) = miner.clone() else {
             return Err("--stratum requires a block store (do not combine with --no-store)".into());
         };
-        let srv = crate::stratum::StratumServer::new(o.stratum.clone(), m, stop.clone(), *log);
-        Some(runtime.block_on(srv.start())?)
+        let srv = crate::stratum::StratumServer::new(resolved_stratum.clone(), m, stop.clone(), *log);
+        let handle = runtime.block_on(srv.start())?;
+        if let Some(bound) = handle.pq_kawpow_addr {
+            if let Ok(mut guard) = pq_bound_addr.lock() {
+                *guard = Some(bound.to_string());
+            }
+        }
+        Some(handle)
     } else {
         None
     };

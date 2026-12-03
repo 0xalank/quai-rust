@@ -141,8 +141,11 @@ pub struct StratumConfig {
     /// Optional authenticated post-quantum hybrid (`X25519 + ML-KEM-768 + ML-DSA-44`)
     /// KAWPOW Stratum listener address (e.g. `127.0.0.1:3337`). Disabled by default.
     pub pq_kawpow_addr: Option<String>,
+    /// Optional path to the persistent 32-byte `ML-DSA-44` pool identity seed file
+    /// (defaults to `<datadir>/stratum/pq_identity.seed` when `pq_kawpow_addr` is enabled).
+    pub pq_identity_file: Option<std::path::PathBuf>,
     /// Optional deterministic 32-byte seed for the PQ Stratum listener's static
-    /// `ML-DSA-44` pool identity (generates an ephemeral OS-random identity when `None`).
+    /// `ML-DSA-44` pool identity (overrides `pq_identity_file` when set programmatically).
     pub pq_identity_seed: Option<[u8; 32]>,
 }
 
@@ -165,9 +168,85 @@ impl Default for StratumConfig {
             auth_token: None,
             subshares: false,
             pq_kawpow_addr: None,
+            pq_identity_file: None,
             pq_identity_seed: None,
         }
     }
+}
+
+/// Load or atomically generate a persistent 32-byte `ML-DSA-44` pool identity seed
+/// at `override_path` or `<datadir>/stratum/pq_identity.seed` (mode `0600` on Unix),
+/// and write the hex-encoded 1,312-byte public key beside it (`pq_identity.pub`) so
+/// miners can pin the pool identity stably across restarts.
+pub fn load_or_create_pq_identity_seed(
+    datadir: &std::path::Path,
+    override_path: Option<&std::path::Path>,
+    log: &Log,
+) -> Result<[u8; 32], String> {
+    let path = match override_path {
+        Some(p) => p.to_path_buf(),
+        None => datadir.join("stratum").join("pq_identity.seed"),
+    };
+    let seed = if path.is_file() {
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("read pq stratum identity {}: {e}", path.display()))?;
+        if raw.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            arr
+        } else {
+            let text = std::str::from_utf8(&raw).map_err(|_| {
+                format!(
+                    "decode pq stratum identity {}: expected 32 raw bytes or 64-char hex",
+                    path.display()
+                )
+            })?;
+            let decoded = quai_primitives::decode_hex(text.trim()).map_err(|e| {
+                format!("decode hex pq stratum identity {}: {e}", path.display())
+            })?;
+            let arr: [u8; 32] = decoded.try_into().map_err(|_| {
+                format!(
+                    "pq stratum identity {} must decode to 32 bytes",
+                    path.display()
+                )
+            })?;
+            arr
+        }
+    } else {
+        let seed = quai_network::pq_transport::ServerIdentity::generate_seed();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create pq stratum dir {}: {e}", parent.display()))?;
+        }
+        let tmp = path.with_extension("seed.tmp");
+        std::fs::write(&tmp, seed)
+            .map_err(|e| format!("write pq stratum identity {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod pq stratum identity {}: {e}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("persist pq stratum identity {}: {e}", path.display()))?;
+        log.info(&format!(
+            "stratum: generated persistent ML-DSA-44 pool identity at {}",
+            path.display()
+        ));
+        seed
+    };
+
+    // Write/refresh companion public-key pin file (`<stem>.pub`) with hex-encoded ML-DSA-44 PK.
+    let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
+    let pk_hex = quai_primitives::encode_hex(&id.public_key_bytes());
+    let pub_path = path.with_extension("pub");
+    if let Err(e) = std::fs::write(&pub_path, format!("{pk_hex}\n")) {
+        log.warn(&format!(
+            "stratum: could not write PQ pool public key {}: {e}",
+            pub_path.display()
+        ));
+    }
+    Ok(seed)
 }
 
 #[derive(Clone)]

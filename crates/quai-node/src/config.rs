@@ -128,6 +128,8 @@ pub const KEYS: &[&str] = &[
     "stratum.api_ws_origins",
     "stratum.auth_token",
     "stratum.subshares",
+    "stratum.pq_kawpow_addr",
+    "stratum.pq_identity_file",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

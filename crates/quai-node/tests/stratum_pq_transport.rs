@@ -288,3 +288,262 @@ async fn production_stratum_authenticated_pq_mitm_and_classical_coexistence() {
     stop.store(true, Ordering::Relaxed);
     handle.stop();
 }
+
+async fn rpc_call_http(addr: &str, method: &str) -> Result<Value, String> {
+    let mut sock = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": []}).to_string();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("write {addr}: {e}"))?;
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw)
+        .await
+        .map_err(|e| format!("read {addr}: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_, json_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed http response: {text}"))?;
+    let parsed: Value =
+        serde_json::from_str(json_body.trim()).map_err(|e| format!("parse json ({json_body}): {e}"))?;
+    Ok(parsed["result"].clone())
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local_addr").port()
+}
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn wait_node_info(rpc_addr: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(info) = rpc_call_http(rpc_addr, "admin_nodeInfo").await {
+            if info["mining"]["stratum"]["pqKawpowAddr"].is_string()
+                && info["mining"]["stratum"]["pqServerPubKey"].is_string()
+            {
+                return info;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for admin_nodeInfo with pqKawpowAddr on {rpc_addr}");
+}
+
+async fn verify_pq_miner_session(pq_addr: &str, pool_pk: &[u8; 1312], worker_login: &str) {
+    let sock = TcpStream::connect(pq_addr)
+        .await
+        .expect("tcp connect binary pq stratum");
+    let mut ch = PqChannel::connect_authenticated(sock, b"quai-stratum-v1", pool_pk)
+        .await
+        .expect("authenticated handshake against binary quai-node");
+    ch.send_frame(
+        json!({"id": 1, "method": "mining.subscribe", "params": ["binary-pq-miner/1.0"]})
+            .to_string()
+            .as_bytes(),
+    )
+    .await
+    .expect("send sub");
+    let sub_raw = ch.recv_frame().await.expect("recv sub");
+    let sub: Value = serde_json::from_slice(&sub_raw).expect("parse sub");
+    assert_eq!(sub["id"], 1);
+    assert!(sub["error"].is_null());
+
+    ch.send_frame(
+        json!({"id": 2, "method": "mining.authorize", "params": [worker_login, "x"]})
+            .to_string()
+            .as_bytes(),
+    )
+    .await
+    .expect("send auth");
+
+    let mut got_auth = false;
+    let mut got_notify = false;
+    for _ in 0..8 {
+        let raw = tokio::time::timeout(Duration::from_secs(5), ch.recv_frame())
+            .await
+            .expect("binary pq recv timeout")
+            .expect("binary pq recv");
+        let msg: Value = serde_json::from_slice(&raw).expect("parse msg");
+        if msg["id"] == 2 && msg["result"] == json!(true) {
+            got_auth = true;
+        }
+        if msg["method"] == "mining.notify" {
+            got_notify = true;
+        }
+        if got_auth && got_notify {
+            break;
+        }
+    }
+    assert!(got_auth, "expected mining.authorize=true from binary quai-node");
+    assert!(got_notify, "expected encrypted mining.notify from binary quai-node");
+}
+
+#[tokio::test]
+async fn binary_operator_config_and_persistent_pin_survives_restart() {
+    let bin = env!("CARGO_BIN_EXE_quai-node");
+    let tmp = std::env::temp_dir().join(format!(
+        "quai-pq-stratum-bin-restart-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let datadir = tmp.join("data");
+    std::fs::create_dir_all(&datadir).expect("mkdir datadir");
+
+    // Operator enables PQ Stratum strictly through the shipped TOML configuration file!
+    let cfg_path = tmp.join("quai-node.toml");
+    let coinbase_hex = "0x0000000000000000000000000000000000000022";
+    let cfg_body = format!(
+        r#"
+network = "local"
+datadir = "{}"
+
+[sync]
+public = false
+
+[miner]
+enabled = true
+coinbase = "{coinbase_hex}"
+
+[stratum]
+enabled = true
+sha_addr = "off"
+scrypt_addr = "off"
+kawpow_addr = "off"
+api_addr = "off"
+pq_kawpow_addr = "127.0.0.1:0"
+"#,
+        datadir.display()
+    );
+    std::fs::write(&cfg_path, cfg_body).expect("write config file");
+    let worker_login = format!("{coinbase_hex}.rig1");
+
+    // --- Boot 1: generate persistent ML-DSA-44 pool identity & verify miner session ---
+    let rpc1 = format!("127.0.0.1:{}", free_loopback_port());
+    let mut child1 = ChildGuard(
+        std::process::Command::new(bin)
+            .args([
+                "run",
+                "--config",
+                cfg_path.to_str().expect("cfg path"),
+                "--rpc-listen",
+                &rpc1,
+                "--rpc-http-api",
+                "quai,admin",
+                "--metrics-listen",
+                "off",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn quai-node boot 1"),
+    );
+
+    let info1 = wait_node_info(&rpc1).await;
+    let pq_addr1 = info1["mining"]["stratum"]["pqKawpowAddr"]
+        .as_str()
+        .expect("pqKawpowAddr boot 1")
+        .to_string();
+    let pk_hex1 = info1["mining"]["stratum"]["pqServerPubKey"]
+        .as_str()
+        .expect("pqServerPubKey boot 1")
+        .to_string();
+
+    // Verify persisted identity files on disk match admin_nodeInfo!
+    let seed_path = datadir.join("stratum").join("pq_identity.seed");
+    let pub_path = datadir.join("stratum").join("pq_identity.pub");
+    assert_eq!(std::fs::read(&seed_path).expect("read seed").len(), 32);
+    assert_eq!(
+        std::fs::read_to_string(&pub_path).expect("read pub").trim(),
+        pk_hex1
+    );
+    let pk_bytes = quai_primitives::decode_hex(&pk_hex1).expect("decode pk hex");
+    let pool_pk: [u8; 1312] = pk_bytes.try_into().expect("1312-byte ML-DSA-44 pubkey");
+
+    verify_pq_miner_session(&pq_addr1, &pool_pk, &worker_login).await;
+
+    // Classical plaintext must be rejected fail-closed on the binary's PQ listener too!
+    {
+        let mut plain = TcpStream::connect(&pq_addr1).await.expect("connect plain");
+        plain
+            .write_all(b"{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"plain\"]}\n")
+            .await
+            .expect("write plain");
+        let mut buf = [0u8; 32];
+        match tokio::time::timeout(Duration::from_secs(2), plain.read(&mut buf))
+            .await
+            .expect("plain read timeout")
+        {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!("expected fail-closed reject on binary PQ port, got {other:?}"),
+        }
+    }
+
+    // Stop Boot 1 completely!
+    let _ = child1.0.kill();
+    let _ = child1.0.wait();
+    drop(child1);
+
+    // --- Boot 2: restart binary on SAME datadir & config, verify pre-restart pin STILL WORKS! ---
+    let rpc2 = format!("127.0.0.1:{}", free_loopback_port());
+    let _child2 = ChildGuard(
+        std::process::Command::new(bin)
+            .args([
+                "run",
+                "--config",
+                cfg_path.to_str().expect("cfg path"),
+                "--rpc-listen",
+                &rpc2,
+                "--rpc-http-api",
+                "quai,admin",
+                "--metrics-listen",
+                "off",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn quai-node boot 2"),
+    );
+
+    let info2 = wait_node_info(&rpc2).await;
+    let pq_addr2 = info2["mining"]["stratum"]["pqKawpowAddr"]
+        .as_str()
+        .expect("pqKawpowAddr boot 2")
+        .to_string();
+    let pk_hex2 = info2["mining"]["stratum"]["pqServerPubKey"]
+        .as_str()
+        .expect("pqServerPubKey boot 2")
+        .to_string();
+    assert_eq!(
+        pk_hex2, pk_hex1,
+        "ML-DSA-44 pool identity must persist unchanged across node restart!"
+    );
+
+    // Miner reconnects using the exact pre-restart pinned `pool_pk`!
+    verify_pq_miner_session(&pq_addr2, &pool_pk, &worker_login).await;
+    eprintln!(
+        "[BINARY-STRATUM-PQ-RESTART] Config-enabled PQ Stratum persisted ML-DSA-44 pin across restart ({pq_addr1} -> {pq_addr2}) OK"
+    );
+
+    drop(_child2);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

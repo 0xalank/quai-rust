@@ -2852,6 +2852,7 @@ dependencies = [
  "async-trait",
  "crypto-bigint",
  "fips203",
+ "fips204",
  "futures",
  "hkdf",
  "libp2p",

@@ -138,6 +138,12 @@ pub struct StratumConfig {
     /// Propagate D/128 KawPoW sub-shares onto workshare gossip so solo/home miners
     /// can broadcast local RPC transactions without waiting for a full workshare.
     pub subshares: bool,
+    /// Optional authenticated post-quantum hybrid (`X25519 + ML-KEM-768 + ML-DSA-44`)
+    /// KAWPOW Stratum listener address (e.g. `127.0.0.1:3337`). Disabled by default.
+    pub pq_kawpow_addr: Option<String>,
+    /// Optional deterministic 32-byte seed for the PQ Stratum listener's static
+    /// `ML-DSA-44` pool identity (generates an ephemeral OS-random identity when `None`).
+    pub pq_identity_seed: Option<[u8; 32]>,
 }
 
 impl Default for StratumConfig {
@@ -158,6 +164,8 @@ impl Default for StratumConfig {
             ws_origins: vec![],
             auth_token: None,
             subshares: false,
+            pq_kawpow_addr: None,
+            pq_identity_seed: None,
         }
     }
 }
@@ -354,6 +362,8 @@ pub struct StratumHandle {
     pub sha_addr: Option<SocketAddr>,
     pub scrypt_addr: Option<SocketAddr>,
     pub kawpow_addr: Option<SocketAddr>,
+    pub pq_kawpow_addr: Option<SocketAddr>,
+    pub pq_server_pk: Option<[u8; quai_network::pq_transport::MLDSA44_PK_LEN]>,
     pub api_addr: Option<SocketAddr>,
     pub stats: Arc<PoolStats>,
     stop: Arc<AtomicBool>,
@@ -455,6 +465,26 @@ impl StratumServer {
             }
             _ => None,
         };
+        let (pq_kawpow_addr, pq_server_pk) = match &self.config.pq_kawpow_addr {
+            Some(addr) if !addr.is_empty() && addr != "off" => {
+                let ln = TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| format!("stratum pq-kawpow listen {addr}: {e}"))?;
+                let local = ln.local_addr().map_err(|e| e.to_string())?;
+                let identity = Arc::new(match self.config.pq_identity_seed {
+                    Some(seed) => quai_network::pq_transport::ServerIdentity::from_seed(seed),
+                    None => quai_network::pq_transport::ServerIdentity::generate(),
+                });
+                let pk = identity.public_key_bytes();
+                self.log.info(&format!(
+                    "stratum: PQ-hybrid KAWPOW (X25519+ML-KEM-768+ML-DSA-44) listening on {local}"
+                ));
+                let srv = self.clone();
+                tokio::spawn(async move { srv.accept_pq_loop(ln, Algo::Kawpow, identity).await });
+                (Some(local), Some(pk))
+            }
+            _ => (None, None),
+        };
         let api_addr = match &self.config.api_addr {
             Some(addr) if !addr.is_empty() && addr != "off" => {
                 let ln = TcpListener::bind(addr)
@@ -484,10 +514,116 @@ impl StratumServer {
             sha_addr,
             scrypt_addr,
             kawpow_addr,
+            pq_kawpow_addr,
+            pq_server_pk,
             api_addr,
             stats: self.stats.clone(),
             stop: self.stop.clone(),
         })
+    }
+
+    async fn accept_pq_loop(
+        self: Arc<Self>,
+        listener: TcpListener,
+        algo: Algo,
+        identity: Arc<quai_network::pq_transport::ServerIdentity>,
+    ) {
+        while !self.stop.load(Ordering::Relaxed) {
+            let accept = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+            let Ok(Ok((stream, peer_addr))) = accept else {
+                continue;
+            };
+            let Ok(permit) = self.conn_permits.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let srv = self.clone();
+            let id = identity.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                srv.handle_pq_conn(stream, peer_addr, algo, id).await;
+            });
+        }
+    }
+
+    async fn handle_pq_conn(
+        self: Arc<Self>,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        algo: Algo,
+        identity: Arc<quai_network::pq_transport::ServerIdentity>,
+    ) {
+        let _ = stream.set_nodelay(true);
+        let hs = tokio::time::timeout(
+            Duration::from_secs(5),
+            quai_network::pq_transport::PqChannel::accept_authenticated(
+                stream,
+                b"quai-stratum-v1",
+                &identity,
+            ),
+        )
+        .await;
+        let Ok(Ok(ch)) = hs else {
+            return;
+        };
+        let (mut pq_reader, mut pq_writer) = ch.into_split();
+
+        let (tx, mut rx) = mpsc::channel::<String>(256);
+        let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let sess = Arc::new(Mutex::new(Session::new(
+            sid,
+            algo,
+            peer_addr.to_string(),
+            self.config.vardiff_enabled,
+            tx,
+        )));
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid, sess.clone());
+
+        let writer = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if pq_writer.send_frame(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let max_len = self.config.max_message_bytes;
+        while !self.stop.load(Ordering::Relaxed) {
+            let read_res = tokio::time::timeout(
+                Duration::from_secs(30),
+                pq_reader.recv_frame_bounded(max_len),
+            )
+            .await;
+            match read_res {
+                Ok(Ok(frame)) => {
+                    let trimmed = std::str::from_utf8(&frame).unwrap_or("").trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    self.handle_message(&sess, trimmed).await;
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sid);
+        let (user, worker, authorized) = {
+            let s = sess.lock().unwrap_or_else(|e| e.into_inner());
+            (s.user.clone(), s.worker_name.clone(), s.authorized)
+        };
+        if authorized {
+            self.stats
+                .worker_disconnected(&user, &worker, algo.as_str());
+        }
+        drop(sess);
+        writer.abort();
     }
 
     async fn accept_loop(self: Arc<Self>, listener: TcpListener, algo: Algo) {

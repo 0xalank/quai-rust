@@ -1,22 +1,27 @@
-//! Hybrid Post-Quantum Transport Channel (`X25519 + NIST FIPS 203 ML-KEM-768`).
+//! Hybrid Post-Quantum Transport Channel (`X25519 + NIST FIPS 203 ML-KEM-768`,
+//! with optional static `NIST FIPS 204 ML-DSA-44` server/pool endpoint authentication).
 //!
-//! Closes Harvest-Now-Decrypt-Later (HNDL) exposure on Quai P2P and Stratum
-//! connections today with zero consensus hardfork and zero breakage of classical
-//! `/quai/1.0.0` peers:
+//! Closes Harvest-Now-Decrypt-Later (HNDL) eavesdropping and (when authenticated
+//! with `FLAG_SERVER_MLDSA44_AUTH`) active MITM attacks on Quai P2P and Stratum
+//! connections with zero consensus hardfork and zero breakage of classical peers:
 //!
-//! - **Key Agreement (1-RTT, 2,369 B wire overhead):**
+//! - **Key Agreement (1-RTT):**
 //!   1. `ClientHello` (`1,225 B + purpose`): `magic("QPQ1") || ver(0x01) || suite(0x01) || flags(2) || x25519_pk(32) || ml_kem_768_ek(1,184) || purpose_len(1) || purpose`.
-//!   2. `ServerHello` (`1,158 B`): `magic("QPQ1") || ver(0x01) || suite(0x01) || flags(2) || x25519_pk(32) || ml_kem_768_ct(1,088) || server_confirm_mac(32)`.
+//!   2. `ServerHello` (`1,158 B` ephemeral, or `3,578 B` when `FLAG_SERVER_MLDSA44_AUTH` is set):
+//!      `magic("QPQ1") || ver(0x01) || suite(0x01) || flags(2) || x25519_pk(32) || ml_kem_768_ct(1,088) || server_confirm_mac(32) [|| mldsa44_sig(2,420)]`.
+//!      When authenticated, `mldsa44_sig` signs `SHA3-256("quai-pq-server-auth-v1" || transcript_hash)`
+//!      with domain context `b"quai-pq-server-auth-v1"`, binding the endpoint's static
+//!      `ML-DSA-44` identity to both classical and PQ ephemeral keys.
 //!   3. `ClientConfirm` (`32 B`): `client_confirm_mac(32)`.
 //! - **Hybrid KDF (`HKDF-SHA3-256`):** Combines `x25519_shared(32) || ml_kem_768_shared(32)`
 //!   bound to `SHA3-256(ClientHello || ServerHello_prefix)`. Security is strictly
-//!   `>= X25519` AND `>= ML-KEM-768` (compliant with CIRG #1 & NSA `PP-26-4956`).
+//!   `>= X25519` AND `>= ML-KEM-768`.
 //! - **Suite Agility:** `SUITE_X25519_MLKEM768 = 0x01`; `0x02` is reserved for a
 //!   future non-lattice code-based `X25519 + HQC` suite.
 //! - **Record Layer (`AES-256-GCM`):** Length-prefixed frames capped at
 //!   `MAX_PQ_FRAME_BYTES` with direction-separated keys/IVs, monotonic 64-bit
-//!   nonces, and authenticated direction + sequence AAD. Fail-closed on any
-//!   tampering, truncation, replay, or frame-size violation.
+//!   nonces, authenticated direction + sequence AAD, and full-duplex split
+//!   (`PqReader` / `PqWriter`).
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -24,7 +29,11 @@ use aes_gcm::{
 };
 use fips203::{
     ml_kem_768,
-    traits::{Decaps, Encaps, KeyGen, SerDes},
+    traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes},
+};
+use fips204::{
+    ml_dsa_44,
+    traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier},
 };
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
@@ -40,10 +49,14 @@ pub const VERSION_V1: u8 = 0x01;
 pub const SUITE_X25519_MLKEM768: u8 = 0x01;
 /// Reserved suite identifier for future code-based `X25519 + HQC-128` backup.
 pub const SUITE_RESERVED_HQC: u8 = 0x02;
+/// Handshake flag requiring static `ML-DSA-44` server/pool endpoint authentication.
+pub const FLAG_SERVER_MLDSA44_AUTH: u16 = 0x0001;
 
 pub const X25519_PK_LEN: usize = 32;
 pub const MLKEM768_EK_LEN: usize = 1184;
 pub const MLKEM768_CT_LEN: usize = 1088;
+pub const MLDSA44_PK_LEN: usize = 1312;
+pub const MLDSA44_SIG_LEN: usize = 2420;
 pub const CONFIRM_MAC_LEN: usize = 32;
 pub const AEAD_TAG_LEN: usize = 16;
 pub const MAX_PURPOSE_LEN: usize = 64;
@@ -53,7 +66,9 @@ pub const MAX_PQ_FRAME_BYTES: usize = crate::MAX_FRAME_BYTES;
 const CLIENT_HELLO_FIXED_LEN: usize = 4 + 1 + 1 + 2 + X25519_PK_LEN + MLKEM768_EK_LEN + 1;
 const SERVER_HELLO_PREFIX_LEN: usize = 4 + 1 + 1 + 2 + X25519_PK_LEN + MLKEM768_CT_LEN;
 const SERVER_HELLO_LEN: usize = SERVER_HELLO_PREFIX_LEN + CONFIRM_MAC_LEN;
+const SERVER_HELLO_AUTH_LEN: usize = SERVER_HELLO_LEN + MLDSA44_SIG_LEN;
 const KDF_SALT: &[u8] = b"quai-pq-hybrid-transport-v1";
+const SERVER_AUTH_CTX: &[u8] = b"quai-pq-server-auth-v1";
 
 /// Handshake and record-layer error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +83,7 @@ pub enum PqTransportError {
     InvalidCiphertext,
     DecapsFailed,
     KeyConfirmFailed,
+    PeerAuthFailed,
     KdfFailed,
     FrameTooLarge(usize),
     SequenceOverflow,
@@ -91,6 +107,9 @@ impl std::fmt::Display for PqTransportError {
             Self::InvalidCiphertext => write!(f, "pq transport: invalid ML-KEM-768 ciphertext"),
             Self::DecapsFailed => write!(f, "pq transport: ML-KEM-768 decapsulation failed"),
             Self::KeyConfirmFailed => write!(f, "pq transport: key confirmation MAC mismatch"),
+            Self::PeerAuthFailed => {
+                write!(f, "pq transport: ML-DSA-44 endpoint authentication failed")
+            }
             Self::KdfFailed => write!(f, "pq transport: HKDF expansion failed"),
             Self::FrameTooLarge(n) => write!(f, "pq transport: frame {n} B exceeds limit"),
             Self::SequenceOverflow => write!(f, "pq transport: AEAD sequence counter exhausted"),
@@ -107,6 +126,54 @@ impl From<io::Error> for PqTransportError {
     fn from(e: io::Error) -> Self {
         Self::Io(e.to_string())
     }
+}
+
+/// Static post-quantum server/pool identity (`NIST FIPS 204 ML-DSA-44`) used to
+/// authenticate the `X25519 + ML-KEM-768` handshake transcript against active MITM.
+#[derive(Clone)]
+pub struct ServerIdentity {
+    pk_bytes: [u8; MLDSA44_PK_LEN],
+    sk_bytes: [u8; 2560],
+}
+
+impl ServerIdentity {
+    /// Generate a fresh OS-random `ML-DSA-44` server identity.
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self::from_seed(seed)
+    }
+
+    /// Derive a deterministic `ML-DSA-44` server identity from a 32-byte seed.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&seed);
+        Self {
+            pk_bytes: pk.into_bytes(),
+            sk_bytes: sk.into_bytes(),
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; MLDSA44_PK_LEN] {
+        self.pk_bytes
+    }
+
+    fn sign_transcript(
+        &self,
+        transcript_hash: &[u8; 32],
+    ) -> Result<[u8; MLDSA44_SIG_LEN], PqTransportError> {
+        let sk = ml_dsa_44::PrivateKey::try_from_bytes(self.sk_bytes)
+            .map_err(|_| PqTransportError::PeerAuthFailed)?;
+        let digest = server_auth_digest(transcript_hash);
+        sk.try_sign_with_seed(&[0u8; 32], &digest, SERVER_AUTH_CTX)
+            .map_err(|_| PqTransportError::PeerAuthFailed)
+    }
+}
+
+fn server_auth_digest(transcript_hash: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(SERVER_AUTH_CTX);
+    h.update(transcript_hash);
+    h.finalize().into()
 }
 
 /// Directional symmetric session keys derived from the hybrid handshake.
@@ -126,23 +193,45 @@ pub struct ClientHandshake {
     x25519_sk: X25519Secret,
     kem_dk: ml_kem_768::DecapsKey,
     hello_wire: Vec<u8>,
+    require_server_auth: bool,
 }
 
 impl ClientHandshake {
-    /// Start a new hybrid `X25519 + ML-KEM-768` handshake using OS randomness.
+    /// Start an ephemeral (unauthenticated) `X25519 + ML-KEM-768` handshake using OS randomness.
     pub fn initiate(purpose: &[u8]) -> Result<(Self, Vec<u8>), PqTransportError> {
+        Self::initiate_with_flags(purpose, 0)
+    }
+
+    /// Start an endpoint-authenticated `X25519 + ML-KEM-768` handshake requiring a valid
+    /// `ML-DSA-44` signature from the server's pinned static public key.
+    pub fn initiate_authenticated(purpose: &[u8]) -> Result<(Self, Vec<u8>), PqTransportError> {
+        Self::initiate_with_flags(purpose, FLAG_SERVER_MLDSA44_AUTH)
+    }
+
+    fn initiate_with_flags(purpose: &[u8], flags: u16) -> Result<(Self, Vec<u8>), PqTransportError> {
         let mut x_seed = [0u8; 32];
         let mut d = [0u8; 32];
         let mut z = [0u8; 32];
         OsRng.fill_bytes(&mut x_seed);
         OsRng.fill_bytes(&mut d);
         OsRng.fill_bytes(&mut z);
-        Self::initiate_deterministic(purpose, x_seed, d, z)
+        Self::initiate_deterministic_with_flags(purpose, flags, x_seed, d, z)
     }
 
-    /// Deterministic handshake initializer for reproducible cross-client test vectors.
+    /// Deterministic ephemeral handshake initializer for reproducible test vectors.
     pub fn initiate_deterministic(
         purpose: &[u8],
+        x25519_seed: [u8; 32],
+        kem_d: [u8; 32],
+        kem_z: [u8; 32],
+    ) -> Result<(Self, Vec<u8>), PqTransportError> {
+        Self::initiate_deterministic_with_flags(purpose, 0, x25519_seed, kem_d, kem_z)
+    }
+
+    /// Deterministic handshake initializer with explicit flags.
+    pub fn initiate_deterministic_with_flags(
+        purpose: &[u8],
+        flags: u16,
         x25519_seed: [u8; 32],
         kem_d: [u8; 32],
         kem_z: [u8; 32],
@@ -159,7 +248,7 @@ impl ClientHandshake {
         wire.extend_from_slice(&MAGIC);
         wire.push(VERSION_V1);
         wire.push(SUITE_X25519_MLKEM768);
-        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&flags.to_be_bytes());
         wire.extend_from_slice(x25519_pk.as_bytes());
         wire.extend_from_slice(&kem_ek_bytes);
         wire.push(purpose.len() as u8);
@@ -169,17 +258,46 @@ impl ClientHandshake {
             x25519_sk,
             kem_dk,
             hello_wire: wire.clone(),
+            require_server_auth: (flags & FLAG_SERVER_MLDSA44_AUTH) != 0,
         };
         Ok((hs, wire))
     }
 
-    /// Finish client-side hybrid handshake from `ServerHello`, returning derived
-    /// session keys and the 32-byte `ClientConfirm` MAC to send back.
+    /// Finish an ephemeral (unauthenticated) client handshake from `ServerHello`.
     pub fn finish(
         self,
         server_hello: &[u8],
     ) -> Result<(SessionKeys, [u8; CONFIRM_MAC_LEN]), PqTransportError> {
-        if server_hello.len() != SERVER_HELLO_LEN {
+        if self.require_server_auth {
+            return Err(PqTransportError::PeerAuthFailed);
+        }
+        self.finish_inner(server_hello, None)
+    }
+
+    /// Finish an endpoint-authenticated client handshake, verifying the server's
+    /// `ML-DSA-44` signature over the full handshake transcript against `expected_server_pk`.
+    pub fn finish_authenticated(
+        self,
+        server_hello: &[u8],
+        expected_server_pk: &[u8; MLDSA44_PK_LEN],
+    ) -> Result<(SessionKeys, [u8; CONFIRM_MAC_LEN]), PqTransportError> {
+        if !self.require_server_auth {
+            return Err(PqTransportError::PeerAuthFailed);
+        }
+        self.finish_inner(server_hello, Some(expected_server_pk))
+    }
+
+    fn finish_inner(
+        self,
+        server_hello: &[u8],
+        expected_server_pk: Option<&[u8; MLDSA44_PK_LEN]>,
+    ) -> Result<(SessionKeys, [u8; CONFIRM_MAC_LEN]), PqTransportError> {
+        let want_len = if expected_server_pk.is_some() {
+            SERVER_HELLO_AUTH_LEN
+        } else {
+            SERVER_HELLO_LEN
+        };
+        if server_hello.len() != want_len {
             return Err(PqTransportError::InvalidCiphertext);
         }
         if server_hello[0..4] != MAGIC {
@@ -191,6 +309,16 @@ impl ClientHandshake {
         if server_hello[5] != SUITE_X25519_MLKEM768 {
             return Err(PqTransportError::UnsupportedSuite(server_hello[5]));
         }
+        let srv_flags = u16::from_be_bytes([server_hello[6], server_hello[7]]);
+        let want_flags = if expected_server_pk.is_some() {
+            FLAG_SERVER_MLDSA44_AUTH
+        } else {
+            0
+        };
+        if srv_flags != want_flags {
+            return Err(PqTransportError::PeerAuthFailed);
+        }
+
         let mut srv_x_bytes = [0u8; X25519_PK_LEN];
         srv_x_bytes.copy_from_slice(&server_hello[8..8 + X25519_PK_LEN]);
         let mut ct_bytes = [0u8; MLKEM768_CT_LEN];
@@ -222,13 +350,22 @@ impl ClientHandshake {
         if !ct_eq_32(&keys.server_confirm, &srv_mac) {
             return Err(PqTransportError::KeyConfirmFailed);
         }
+        if let Some(pk_bytes) = expected_server_pk {
+            let pk = ml_dsa_44::PublicKey::try_from_bytes(*pk_bytes)
+                .map_err(|_| PqTransportError::PeerAuthFailed)?;
+            let mut sig = [0u8; MLDSA44_SIG_LEN];
+            sig.copy_from_slice(&server_hello[SERVER_HELLO_LEN..SERVER_HELLO_AUTH_LEN]);
+            let digest = server_auth_digest(&keys.transcript_hash);
+            if !pk.verify(&digest, &sig, SERVER_AUTH_CTX) {
+                return Err(PqTransportError::PeerAuthFailed);
+            }
+        }
         let client_confirm = keys.client_confirm;
         Ok((keys, client_confirm))
     }
 }
 
-/// Respond to a `ClientHello` using OS randomness, returning `ServerHello` bytes
-/// and the derived `SessionKeys` (caller must still verify `ClientConfirm`).
+/// Respond to an ephemeral `ClientHello` using OS randomness.
 pub fn server_accept(
     expected_purpose: &[u8],
     client_hello: &[u8],
@@ -237,13 +374,67 @@ pub fn server_accept(
     let mut encaps_m = [0u8; 32];
     OsRng.fill_bytes(&mut x_seed);
     OsRng.fill_bytes(&mut encaps_m);
-    server_accept_deterministic(expected_purpose, client_hello, x_seed, encaps_m)
+    server_accept_inner(expected_purpose, client_hello, None, x_seed, encaps_m)
 }
 
-/// Deterministic server responder for reproducible cross-client test vectors.
+/// Respond to an endpoint-authenticated `ClientHello`, signing the full handshake
+/// transcript with `identity` (`ML-DSA-44`). Rejects clients that do not set
+/// `FLAG_SERVER_MLDSA44_AUTH`.
+pub fn server_accept_authenticated(
+    expected_purpose: &[u8],
+    client_hello: &[u8],
+    identity: &ServerIdentity,
+) -> Result<(Vec<u8>, SessionKeys), PqTransportError> {
+    let mut x_seed = [0u8; 32];
+    let mut encaps_m = [0u8; 32];
+    OsRng.fill_bytes(&mut x_seed);
+    OsRng.fill_bytes(&mut encaps_m);
+    server_accept_inner(
+        expected_purpose,
+        client_hello,
+        Some(identity),
+        x_seed,
+        encaps_m,
+    )
+}
+
+/// Deterministic ephemeral server responder for reproducible test vectors.
 pub fn server_accept_deterministic(
     expected_purpose: &[u8],
     client_hello: &[u8],
+    server_x25519_seed: [u8; 32],
+    kem_encaps_seed: [u8; 32],
+) -> Result<(Vec<u8>, SessionKeys), PqTransportError> {
+    server_accept_inner(
+        expected_purpose,
+        client_hello,
+        None,
+        server_x25519_seed,
+        kem_encaps_seed,
+    )
+}
+
+/// Deterministic authenticated server responder for reproducible test vectors.
+pub fn server_accept_authenticated_deterministic(
+    expected_purpose: &[u8],
+    client_hello: &[u8],
+    identity: &ServerIdentity,
+    server_x25519_seed: [u8; 32],
+    kem_encaps_seed: [u8; 32],
+) -> Result<(Vec<u8>, SessionKeys), PqTransportError> {
+    server_accept_inner(
+        expected_purpose,
+        client_hello,
+        Some(identity),
+        server_x25519_seed,
+        kem_encaps_seed,
+    )
+}
+
+fn server_accept_inner(
+    expected_purpose: &[u8],
+    client_hello: &[u8],
+    identity: Option<&ServerIdentity>,
     server_x25519_seed: [u8; 32],
     kem_encaps_seed: [u8; 32],
 ) -> Result<(Vec<u8>, SessionKeys), PqTransportError> {
@@ -259,6 +450,16 @@ pub fn server_accept_deterministic(
     if client_hello[5] != SUITE_X25519_MLKEM768 {
         return Err(PqTransportError::UnsupportedSuite(client_hello[5]));
     }
+    let cli_flags = u16::from_be_bytes([client_hello[6], client_hello[7]]);
+    let want_flags = if identity.is_some() {
+        FLAG_SERVER_MLDSA44_AUTH
+    } else {
+        0
+    };
+    if cli_flags != want_flags {
+        return Err(PqTransportError::PeerAuthFailed);
+    }
+
     let purpose_len = client_hello[CLIENT_HELLO_FIXED_LEN - 1] as usize;
     if purpose_len > MAX_PURPOSE_LEN
         || client_hello.len() != CLIENT_HELLO_FIXED_LEN + purpose_len
@@ -290,11 +491,16 @@ pub fn server_accept_deterministic(
     let kem_ct_bytes = kem_ct.into_bytes();
     let kem_shared = kem_ss.into_bytes();
 
-    let mut server_hello = Vec::with_capacity(SERVER_HELLO_LEN);
+    let cap = if identity.is_some() {
+        SERVER_HELLO_AUTH_LEN
+    } else {
+        SERVER_HELLO_LEN
+    };
+    let mut server_hello = Vec::with_capacity(cap);
     server_hello.extend_from_slice(&MAGIC);
     server_hello.push(VERSION_V1);
     server_hello.push(SUITE_X25519_MLKEM768);
-    server_hello.extend_from_slice(&0u16.to_be_bytes());
+    server_hello.extend_from_slice(&want_flags.to_be_bytes());
     server_hello.extend_from_slice(srv_x_pk.as_bytes());
     server_hello.extend_from_slice(&kem_ct_bytes);
 
@@ -305,6 +511,10 @@ pub fn server_accept_deterministic(
         &server_hello,
     )?;
     server_hello.extend_from_slice(&keys.server_confirm);
+    if let Some(id) = identity {
+        let sig = id.sign_transcript(&keys.transcript_hash)?;
+        server_hello.extend_from_slice(&sig);
+    }
     Ok((server_hello, keys))
 }
 
@@ -320,40 +530,16 @@ pub fn verify_client_confirm(
     }
 }
 
-/// Stateful directional AEAD cipher pair (encryptor + decryptor) with strict
-/// monotonic sequence numbers and direction-separated AAD.
-pub struct RecordCipher {
-    tx_cipher: Aes256Gcm,
-    rx_cipher: Aes256Gcm,
-    tx_iv: [u8; 4],
-    rx_iv: [u8; 4],
-    tx_dir: u8,
-    rx_dir: u8,
-    tx_seq: u64,
-    rx_seq: u64,
+/// One-way AEAD encryptor for full-duplex split channels.
+pub struct SendCipher {
+    cipher: Aes256Gcm,
+    iv: [u8; 4],
+    dir: u8,
+    seq: u64,
     poisoned: bool,
 }
 
-impl RecordCipher {
-    pub fn from_keys(keys: &SessionKeys, is_client: bool) -> Self {
-        let (tx_k, rx_k, tx_iv, rx_iv, tx_dir, rx_dir) = if is_client {
-            (&keys.c2s_key, &keys.s2c_key, keys.c2s_iv, keys.s2c_iv, 0u8, 1u8)
-        } else {
-            (&keys.s2c_key, &keys.c2s_key, keys.s2c_iv, keys.c2s_iv, 1u8, 0u8)
-        };
-        Self {
-            tx_cipher: Aes256Gcm::new(tx_k.into()),
-            rx_cipher: Aes256Gcm::new(rx_k.into()),
-            tx_iv,
-            rx_iv,
-            tx_dir,
-            rx_dir,
-            tx_seq: 0,
-            rx_seq: 0,
-            poisoned: false,
-        }
-    }
-
+impl SendCipher {
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PqTransportError> {
         if self.poisoned {
             return Err(PqTransportError::ChannelPoisoned);
@@ -361,13 +547,13 @@ impl RecordCipher {
         if plaintext.len() > MAX_PQ_FRAME_BYTES {
             return Err(PqTransportError::FrameTooLarge(plaintext.len()));
         }
-        let seq = self.tx_seq;
-        self.tx_seq = seq
+        let seq = self.seq;
+        self.seq = seq
             .checked_add(1)
             .ok_or(PqTransportError::SequenceOverflow)?;
-        let nonce_bytes = make_nonce(self.tx_iv, seq);
-        let aad = make_aad(self.tx_dir, seq);
-        self.tx_cipher
+        let nonce_bytes = make_nonce(self.iv, seq);
+        let aad = make_aad(self.dir, seq);
+        self.cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -380,7 +566,18 @@ impl RecordCipher {
                 PqTransportError::EncryptFailed
             })
     }
+}
 
+/// One-way AEAD decryptor for full-duplex split channels.
+pub struct RecvCipher {
+    cipher: Aes256Gcm,
+    iv: [u8; 4],
+    dir: u8,
+    seq: u64,
+    poisoned: bool,
+}
+
+impl RecvCipher {
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, PqTransportError> {
         if self.poisoned {
             return Err(PqTransportError::ChannelPoisoned);
@@ -389,13 +586,13 @@ impl RecordCipher {
             self.poisoned = true;
             return Err(PqTransportError::FrameTooLarge(ciphertext.len()));
         }
-        let seq = self.rx_seq;
-        self.rx_seq = seq
+        let seq = self.seq;
+        self.seq = seq
             .checked_add(1)
             .ok_or(PqTransportError::SequenceOverflow)?;
-        let nonce_bytes = make_nonce(self.rx_iv, seq);
-        let aad = make_aad(self.rx_dir, seq);
-        self.rx_cipher
+        let nonce_bytes = make_nonce(self.iv, seq);
+        let aad = make_aad(self.dir, seq);
+        self.cipher
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -407,6 +604,51 @@ impl RecordCipher {
                 self.poisoned = true;
                 PqTransportError::DecryptFailed
             })
+    }
+}
+
+/// Bidirectional AEAD cipher pair with strict monotonic sequence numbers and
+/// direction-separated AAD.
+pub struct RecordCipher {
+    send: SendCipher,
+    recv: RecvCipher,
+}
+
+impl RecordCipher {
+    pub fn from_keys(keys: &SessionKeys, is_client: bool) -> Self {
+        let (tx_k, rx_k, tx_iv, rx_iv, tx_dir, rx_dir) = if is_client {
+            (&keys.c2s_key, &keys.s2c_key, keys.c2s_iv, keys.s2c_iv, 0u8, 1u8)
+        } else {
+            (&keys.s2c_key, &keys.c2s_key, keys.s2c_iv, keys.c2s_iv, 1u8, 0u8)
+        };
+        Self {
+            send: SendCipher {
+                cipher: Aes256Gcm::new(tx_k.into()),
+                iv: tx_iv,
+                dir: tx_dir,
+                seq: 0,
+                poisoned: false,
+            },
+            recv: RecvCipher {
+                cipher: Aes256Gcm::new(rx_k.into()),
+                iv: rx_iv,
+                dir: rx_dir,
+                seq: 0,
+                poisoned: false,
+            },
+        }
+    }
+
+    pub fn into_split(self) -> (RecvCipher, SendCipher) {
+        (self.recv, self.send)
+    }
+
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PqTransportError> {
+        self.send.seal(plaintext)
+    }
+
+    pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, PqTransportError> {
+        self.recv.open(ciphertext)
     }
 }
 
@@ -496,12 +738,85 @@ pub struct PqChannel<S> {
     transcript_hash: [u8; 32],
 }
 
+/// Read half of a split full-duplex `PqChannel`.
+#[cfg(feature = "native-transport")]
+pub struct PqReader<R> {
+    reader: R,
+    cipher: RecvCipher,
+}
+
+/// Write half of a split full-duplex `PqChannel`.
+#[cfg(feature = "native-transport")]
+pub struct PqWriter<W> {
+    writer: W,
+    cipher: SendCipher,
+}
+
+#[cfg(feature = "native-transport")]
+impl<R: tokio::io::AsyncRead + Unpin> PqReader<R> {
+    /// Receive, authenticate, and decrypt one framed message with a caller-supplied byte cap.
+    pub async fn recv_frame_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, PqTransportError> {
+        use tokio::io::AsyncReadExt;
+        let cap = max_bytes.min(MAX_PQ_FRAME_BYTES);
+        let mut prefix = [0u8; 4];
+        self.reader.read_exact(&mut prefix).await?;
+        let len = u32::from_be_bytes(prefix) as usize;
+        if len < AEAD_TAG_LEN || len > cap + AEAD_TAG_LEN {
+            return Err(PqTransportError::FrameTooLarge(len));
+        }
+        let mut ct = vec![0u8; len];
+        self.reader.read_exact(&mut ct).await?;
+        self.cipher.open(&ct)
+    }
+
+    pub async fn recv_frame(&mut self) -> Result<Vec<u8>, PqTransportError> {
+        self.recv_frame_bounded(MAX_PQ_FRAME_BYTES).await
+    }
+}
+
+#[cfg(feature = "native-transport")]
+impl<W: tokio::io::AsyncWrite + Unpin> PqWriter<W> {
+    pub async fn send_frame(&mut self, plaintext: &[u8]) -> Result<(), PqTransportError> {
+        use tokio::io::AsyncWriteExt;
+        let ct = self.cipher.seal(plaintext)?;
+        let len = u32::try_from(ct.len()).map_err(|_| PqTransportError::FrameTooLarge(ct.len()))?;
+        self.writer.write_all(&len.to_be_bytes()).await?;
+        self.writer.write_all(&ct).await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-transport")]
+impl PqChannel<tokio::net::TcpStream> {
+    /// Split an established TCP `PqChannel` into independent full-duplex read/write halves.
+    pub fn into_split(
+        self,
+    ) -> (
+        PqReader<tokio::net::tcp::OwnedReadHalf>,
+        PqWriter<tokio::net::tcp::OwnedWriteHalf>,
+    ) {
+        let (r, w) = self.stream.into_split();
+        let (rc, sc) = self.cipher.into_split();
+        (
+            PqReader {
+                reader: r,
+                cipher: rc,
+            },
+            PqWriter {
+                writer: w,
+                cipher: sc,
+            },
+        )
+    }
+}
+
 #[cfg(feature = "native-transport")]
 impl<S> PqChannel<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    /// Perform the client-side `X25519 + ML-KEM-768` handshake on `stream`.
+    /// Perform an ephemeral (unauthenticated) client handshake on `stream`.
     pub async fn connect(mut stream: S, purpose: &[u8]) -> Result<Self, PqTransportError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (hs, hello) = ClientHandshake::initiate(purpose)?;
@@ -522,11 +837,67 @@ where
         })
     }
 
-    /// Perform the server-side `X25519 + ML-KEM-768` handshake on `stream`.
-    pub async fn accept(mut stream: S, expected_purpose: &[u8]) -> Result<Self, PqTransportError> {
+    /// Perform an endpoint-authenticated client handshake, verifying the server's
+    /// `ML-DSA-44` signature against `expected_server_pk` before transmitting `ClientConfirm`.
+    pub async fn connect_authenticated(
+        mut stream: S,
+        purpose: &[u8],
+        expected_server_pk: &[u8; MLDSA44_PK_LEN],
+    ) -> Result<Self, PqTransportError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut fixed = vec![0u8; CLIENT_HELLO_FIXED_LEN];
-        stream.read_exact(&mut fixed).await?;
+        let (hs, hello) = ClientHandshake::initiate_authenticated(purpose)?;
+        stream.write_all(&hello).await?;
+        stream.flush().await?;
+
+        let mut srv_hello = vec![0u8; SERVER_HELLO_AUTH_LEN];
+        stream.read_exact(&mut srv_hello).await?;
+        let (keys, client_confirm) = hs.finish_authenticated(&srv_hello, expected_server_pk)?;
+        stream.write_all(&client_confirm).await?;
+        stream.flush().await?;
+
+        let transcript_hash = keys.transcript_hash;
+        Ok(Self {
+            stream,
+            cipher: RecordCipher::from_keys(&keys, true),
+            transcript_hash,
+        })
+    }
+
+    /// Perform an ephemeral (unauthenticated) server handshake on `stream`.
+    pub async fn accept(stream: S, expected_purpose: &[u8]) -> Result<Self, PqTransportError> {
+        Self::accept_inner(stream, expected_purpose, None).await
+    }
+
+    /// Perform an endpoint-authenticated server handshake signing the handshake
+    /// transcript with `identity` (`ML-DSA-44`). Rejects classical plaintext or
+    /// unauthenticated peers fail-closed.
+    pub async fn accept_authenticated(
+        stream: S,
+        expected_purpose: &[u8],
+        identity: &ServerIdentity,
+    ) -> Result<Self, PqTransportError> {
+        Self::accept_inner(stream, expected_purpose, Some(identity)).await
+    }
+
+    async fn accept_inner(
+        mut stream: S,
+        expected_purpose: &[u8],
+        identity: Option<&ServerIdentity>,
+    ) -> Result<Self, PqTransportError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Read the 4-byte magic first so classical plaintext clients (e.g. JSON `{"id"...`)
+        // fail closed immediately with `BadMagic` instead of blocking for 1,225 bytes.
+        let mut magic = [0u8; 4];
+        stream.read_exact(&mut magic).await?;
+        if magic != MAGIC {
+            return Err(PqTransportError::BadMagic);
+        }
+        let mut rest = vec![0u8; CLIENT_HELLO_FIXED_LEN - 4];
+        stream.read_exact(&mut rest).await?;
+        let mut fixed = Vec::with_capacity(CLIENT_HELLO_FIXED_LEN + MAX_PURPOSE_LEN);
+        fixed.extend_from_slice(&magic);
+        fixed.extend_from_slice(&rest);
+
         let plen = fixed[CLIENT_HELLO_FIXED_LEN - 1] as usize;
         if plen > MAX_PURPOSE_LEN {
             return Err(PqTransportError::PurposeTooLong(plen));
@@ -537,7 +908,10 @@ where
         }
         fixed.extend_from_slice(&purpose);
 
-        let (srv_hello, keys) = server_accept(expected_purpose, &fixed)?;
+        let (srv_hello, keys) = match identity {
+            Some(id) => server_accept_authenticated(expected_purpose, &fixed, id)?,
+            None => server_accept(expected_purpose, &fixed)?,
+        };
         stream.write_all(&srv_hello).await?;
         stream.flush().await?;
 
@@ -557,7 +931,6 @@ where
         self.transcript_hash
     }
 
-    /// Encrypt and transmit one framed application message.
     pub async fn send_frame(&mut self, plaintext: &[u8]) -> Result<(), PqTransportError> {
         use tokio::io::AsyncWriteExt;
         let ct = self.cipher.seal(plaintext)?;
@@ -568,7 +941,6 @@ where
         Ok(())
     }
 
-    /// Receive, authenticate, and decrypt one framed application message.
     pub async fn recv_frame(&mut self) -> Result<Vec<u8>, PqTransportError> {
         use tokio::io::AsyncReadExt;
         let mut prefix = [0u8; 4];

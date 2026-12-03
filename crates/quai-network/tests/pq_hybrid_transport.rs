@@ -3,8 +3,9 @@
 //! Stratum session encryption, handshake latency, throughput, and tamper/MITM rejection.
 
 use quai_network::pq_transport::{
-    server_accept_deterministic, verify_client_confirm, ClientHandshake, PqChannel,
-    PqTransportError, RecordCipher, SUITE_RESERVED_HQC,
+    server_accept_authenticated_deterministic, server_accept_deterministic, verify_client_confirm,
+    ClientHandshake, PqChannel, PqTransportError, RecordCipher, ServerIdentity,
+    FLAG_SERVER_MLDSA44_AUTH, SUITE_RESERVED_HQC,
 };
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
@@ -77,6 +78,68 @@ fn deterministic_hybrid_handshake_and_tamper_rejection() {
     // Replaying frame 0 at seq 1 must fail authentication & poison channel!
     assert_eq!(s_rec.open(&ct0).unwrap_err(), PqTransportError::DecryptFailed);
     assert_eq!(s_rec.open(&ct1).unwrap_err(), PqTransportError::ChannelPoisoned);
+
+    // 6. Authenticated ML-DSA-44 endpoint handshake + MITM / wrong-key / downgrade rejection
+    let srv_id = ServerIdentity::from_seed([0x77; 32]);
+    let wrong_id = ServerIdentity::from_seed([0x88; 32]);
+    let (ahs, ahello) = ClientHandshake::initiate_deterministic_with_flags(
+        b"quai-stratum-v1",
+        FLAG_SERVER_MLDSA44_AUTH,
+        [0x12; 32],
+        [0x23; 32],
+        [0x34; 32],
+    )
+    .expect("auth init");
+    let (asrv_hello, asrv_keys) = server_accept_authenticated_deterministic(
+        b"quai-stratum-v1",
+        &ahello,
+        &srv_id,
+        [0x45; 32],
+        [0x56; 32],
+    )
+    .expect("auth accept");
+    let (acli_keys, aconfirm) = ahs
+        .finish_authenticated(&asrv_hello, &srv_id.public_key_bytes())
+        .expect("auth finish");
+    verify_client_confirm(&asrv_keys, &aconfirm).expect("auth confirm");
+    assert_eq!(acli_keys.transcript_hash, asrv_keys.transcript_hash);
+
+    // Wrong pinned pool key (MITM impersonation) -> PeerAuthFailed
+    let (ahs_wrong, ahello_wrong) = ClientHandshake::initiate_deterministic_with_flags(
+        b"quai-stratum-v1",
+        FLAG_SERVER_MLDSA44_AUTH,
+        [0x12; 32],
+        [0x23; 32],
+        [0x34; 32],
+    )
+    .expect("auth init");
+    let (asrv_wrong, _) = server_accept_authenticated_deterministic(
+        b"quai-stratum-v1",
+        &ahello_wrong,
+        &srv_id,
+        [0x45; 32],
+        [0x56; 32],
+    )
+    .expect("auth accept");
+    assert_eq!(
+        ahs_wrong
+            .finish_authenticated(&asrv_wrong, &wrong_id.public_key_bytes())
+            .unwrap_err(),
+        PqTransportError::PeerAuthFailed
+    );
+
+    // Client stripping auth flag against authenticated server -> PeerAuthFailed
+    assert_eq!(
+        server_accept_authenticated_deterministic(
+            b"quai-p2p-v1",
+            &hello,
+            &srv_id,
+            [0x45; 32],
+            [0x56; 32]
+        )
+        .unwrap_err(),
+        PqTransportError::PeerAuthFailed
+    );
 }
 
 #[tokio::test]

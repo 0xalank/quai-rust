@@ -2245,6 +2245,24 @@ impl Processor {
         let prime_hash = self.checker.heads[0]
             .map(|h| h.0)
             .unwrap_or_else(|| self.checker.chain.genesis_hash());
+        // Stamp genuine cumulative PoEM zone entropy (`parent_entropy[2] + intrinsic(parent_pow)`)
+        // so `--network local` blocks carry authentic PoEM weights matching `go-quai/core/poem.go`.
+        let parent_total_entropy = if parent_num == 0 {
+            Uint::ZERO
+        } else {
+            let parent_pow = uncles::pow_hash(&self.checker.caches, parent.header())
+                .map_err(|e| format!("local parent pow: {}", describe(&e)))?;
+            let parent_s = quai_consensus::rules::intrinsic(parent_pow)
+                .map_err(|e| format!("local parent intrinsic: {}", describe(&e)))?;
+            let parent_prev = pb
+                .parent_entropy
+                .get(2)
+                .map(|b| quai_consensus::share_rules::uint(b))
+                .transpose()
+                .map_err(|e| format!("local parent entropy: {}", describe(&e)))?
+                .unwrap_or(Uint::ZERO);
+            parent_prev.wrapping_add(&parent_s)
+        };
         let mut next_body = pb.clone();
         if next_body.parent_hash.len() == 3 {
             next_body.parent_hash[2] = ProtoHash {
@@ -2253,6 +2271,12 @@ impl Processor {
         }
         if next_body.number.len() == 3 {
             next_body.number[2] = trim_u64(next_num);
+        }
+        if next_body.parent_entropy.len() == 3 {
+            next_body.parent_entropy[2] = trim_u256(parent_total_entropy);
+        }
+        if next_body.parent_delta_entropy.len() == 3 {
+            next_body.parent_delta_entropy[2] = trim_u256(parent_total_entropy);
         }
         next_body.prime_terminus_hash = Some(ProtoHash {
             value: prime_hash.to_vec(),
@@ -2568,8 +2592,12 @@ impl Processor {
                 .map_err(io_err("local block store"))?;
             store.flush(true).map_err(io_err("local block flush"))?;
         }
+        self.summary.heights = next_num;
         self.summary.highest_passed = Some(next_num);
         self.publish()?;
+        if self.dir.is_some() && next_num % self.settings.checkpoint_every == 0 {
+            self.write_checkpoint(log)?;
+        }
         log.info(&format!(
             "local devnet: sealed block #{next_num} {} ({tx_count} txs)",
             hex(&hash)

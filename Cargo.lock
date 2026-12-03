@@ -2848,9 +2848,12 @@ dependencies = [
 name = "quai-network"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "crypto-bigint",
+ "fips203",
  "futures",
+ "hkdf",
  "libp2p",
  "libp2p-stream",
  "prost",
@@ -2858,9 +2861,12 @@ dependencies = [
  "quai-execution",
  "quai-primitives",
  "quai-store",
+ "rand_core 0.6.4",
  "serde_json",
  "sha2 0.10.9",
+ "sha3 0.10.8",
  "tokio",
+ "x25519-dalek",
 ]
 
 [[package]]

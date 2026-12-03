@@ -210,12 +210,27 @@ fn parse_pq_identity_seed_bytes(
         .map_err(|_| format!("pq stratum identity {} must decode to 32 bytes", path.display()))
 }
 
-fn sync_parent_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let dir = std::fs::File::open(parent)?;
-            dir.sync_all()?;
-        }
+/// Resolve the directory containing `path` for `fsync` barriers, normalizing bare
+/// relative filenames (whose `Path::parent()` is `""`) to `"."`.
+pub fn pq_identity_parent_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
+}
+
+/// Issue an OS directory `fsync` barrier for the parent directory of `path`.
+/// Propagates open and sync errors on Unix so callers never report durability on failure.
+pub fn sync_pq_identity_parent_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
+    let parent = pq_identity_parent_dir(path);
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
     }
     Ok(())
 }
@@ -240,7 +255,8 @@ fn unique_tmp_path(base: &std::path::Path, tag: &str) -> std::path::PathBuf {
 /// First-time creation creates the temporary secret file owner-only (`0600` on
 /// Unix) from the very first syscall, `fsync`s the file, publishes it via
 /// `hard_link` so concurrent initializers can never overwrite an existing seed,
-/// and `fsync`s the parent directory for power-loss durability.
+/// and issues a fail-closed parent-directory `fsync` (normalizing bare relative
+/// filenames to `"."`).
 pub fn load_or_create_pq_identity_seed(
     datadir: &std::path::Path,
     override_path: Option<&std::path::Path>,
@@ -285,12 +301,12 @@ pub fn load_or_create_pq_identity_seed(
         match std::fs::hard_link(&tmp, &path) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&tmp);
-                if let Err(e) = sync_parent_dir(&path) {
-                    log.warn(&format!(
-                        "stratum: could not fsync parent dir for {}: {e}",
+                sync_pq_identity_parent_dir(&path).map_err(|e| {
+                    format!(
+                        "fsync parent dir for pq stratum identity {}: {e}",
                         path.display()
-                    ));
-                }
+                    )
+                })?;
                 log.info(&format!(
                     "stratum: generated persistent ML-DSA-44 pool identity at {}",
                     path.display()
@@ -299,6 +315,12 @@ pub fn load_or_create_pq_identity_seed(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let _ = std::fs::remove_file(&tmp);
+                sync_pq_identity_parent_dir(&path).map_err(|se| {
+                    format!(
+                        "fsync parent dir for concurrently-created pq stratum identity {}: {se}",
+                        path.display()
+                    )
+                })?;
                 let raw = std::fs::read(&path).map_err(|re| {
                     format!(
                         "read concurrently-created pq stratum identity {}: {re}",
@@ -322,23 +344,29 @@ pub fn load_or_create_pq_identity_seed(
     if pub_path != path {
         let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
         let pk_hex = quai_primitives::encode_hex(&id.public_key_bytes());
-        let pub_tmp = unique_tmp_path(&pub_path, "pub");
-        let write_res = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pub_tmp)
-            .and_then(|mut f| {
-                f.write_all(format!("{pk_hex}\n").as_bytes())?;
-                f.sync_all()
-            })
-            .and_then(|_| std::fs::rename(&pub_tmp, &pub_path))
-            .and_then(|_| sync_parent_dir(&pub_path));
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&pub_tmp);
-            log.warn(&format!(
-                "stratum: could not write PQ pool public key {}: {e}",
-                pub_path.display()
-            ));
+        let expected_contents = format!("{pk_hex}\n");
+        let already_matches = std::fs::read_to_string(&pub_path)
+            .map(|existing| existing == expected_contents)
+            .unwrap_or(false);
+        if !already_matches {
+            let pub_tmp = unique_tmp_path(&pub_path, "pub");
+            let write_res = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pub_tmp)
+                .and_then(|mut f| {
+                    f.write_all(expected_contents.as_bytes())?;
+                    f.sync_all()
+                })
+                .and_then(|_| std::fs::rename(&pub_tmp, &pub_path))
+                .and_then(|_| sync_pq_identity_parent_dir(&pub_path));
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&pub_tmp);
+                return Err(format!(
+                    "persist pq stratum public key {}: {e}",
+                    pub_path.display()
+                ));
+            }
         }
     }
     Ok(seed)

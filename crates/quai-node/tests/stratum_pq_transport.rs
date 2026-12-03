@@ -550,7 +550,25 @@ pq_kawpow_addr = "127.0.0.1:0"
 
 #[test]
 fn pq_identity_seed_hardening_mode_concurrency_and_pub_collision() {
-    use quai_node::stratum::{load_or_create_pq_identity_seed, pq_identity_pub_path};
+    use quai_node::stratum::{
+        load_or_create_pq_identity_seed, pq_identity_parent_dir, pq_identity_pub_path,
+        sync_pq_identity_parent_dir,
+    };
+
+    // 0. Bare relative filenames normalize parent dir to "." and dir-sync propagates errors.
+    assert_eq!(
+        pq_identity_parent_dir(std::path::Path::new("bare_pool.seed")),
+        std::path::Path::new(".")
+    );
+    sync_pq_identity_parent_dir(std::path::Path::new("bare_pool.seed"))
+        .expect("bare relative filename must sync current directory '.'");
+    assert!(
+        sync_pq_identity_parent_dir(std::path::Path::new(
+            "/nonexistent_quai_pq_sync_dir_9f985a6/pq_identity.seed"
+        ))
+        .is_err(),
+        "directory sync failure must propagate Err, never report success"
+    );
 
     let tmp = std::env::temp_dir().join(format!(
         "quai-pq-seed-hardening-{}",
@@ -640,6 +658,25 @@ fn pq_identity_seed_hardening_mode_concurrency_and_pub_collision() {
             !name.to_string_lossy().ends_with(".tmp"),
             "leftover temp file found: {:?}",
             name
+        );
+    }
+
+    // 3. On Unix, if parent directory cannot be opened for fsync (mode 0300: write+exec, no read),
+    //    `load_or_create_pq_identity_seed` MUST propagate an error rather than reporting success.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let nosync_dir = tmp.join("nosync_dir");
+        std::fs::create_dir_all(&nosync_dir).expect("mkdir nosync_dir");
+        std::fs::set_permissions(&nosync_dir, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod 0300");
+        let nosync_seed = nosync_dir.join("pq_identity.seed");
+        let res = load_or_create_pq_identity_seed(&tmp, Some(&nosync_seed), &log);
+        // Restore permissions immediately so cleanup always succeeds even on assertion failure.
+        let _ = std::fs::set_permissions(&nosync_dir, std::fs::Permissions::from_mode(0o700));
+        assert!(
+            res.is_err(),
+            "parent-dir fsync failure must return Err instead of silently succeeding"
         );
     }
 

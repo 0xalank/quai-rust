@@ -547,3 +547,101 @@ pq_kawpow_addr = "127.0.0.1:0"
     drop(_child2);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pq_identity_seed_hardening_mode_concurrency_and_pub_collision() {
+    use quai_node::stratum::{load_or_create_pq_identity_seed, pq_identity_pub_path};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "quai-pq-seed-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let log = Log::new(Level::Error);
+
+    // 1. Custom seed filename ending in `.pub` MUST NOT collide with generated pubkey file!
+    let custom_seed_path = tmp.join("pool_key.pub");
+    let expected_pub_path = pq_identity_pub_path(&custom_seed_path);
+    assert_ne!(custom_seed_path, expected_pub_path);
+    assert_eq!(expected_pub_path, tmp.join("pool_key.pub.pub"));
+
+    let seed1 = load_or_create_pq_identity_seed(&tmp, Some(&custom_seed_path), &log)
+        .expect("create custom .pub seed");
+    assert_eq!(
+        std::fs::read(&custom_seed_path).expect("read custom seed"),
+        seed1.to_vec(),
+        "public key write must never overwrite custom .pub seed file"
+    );
+    let id1 = ServerIdentity::from_seed(seed1);
+    assert_eq!(
+        std::fs::read_to_string(&expected_pub_path)
+            .expect("read distinct pub file")
+            .trim(),
+        encode_hex(&id1.public_key_bytes())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&custom_seed_path)
+            .expect("stat seed")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "seed file must be owner-only 0600");
+    }
+
+    // Reloading must return the exact same seed without clobbering.
+    let seed1_reload = load_or_create_pq_identity_seed(&tmp, Some(&custom_seed_path), &log)
+        .expect("reload custom seed");
+    assert_eq!(seed1_reload, seed1);
+
+    // 2. Concurrent first-time initialization across 8 threads must converge on ONE seed!
+    let race_dir = tmp.join("race");
+    std::fs::create_dir_all(&race_dir).expect("mkdir race");
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let d = race_dir.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let l = Log::new(Level::Error);
+            b.wait();
+            load_or_create_pq_identity_seed(&d, None, &l).expect("concurrent seed init")
+        }));
+    }
+    let results: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for s in &results {
+        assert_eq!(
+            s, &results[0],
+            "all concurrent initializers must observe the exact same persisted pool seed"
+        );
+    }
+    let race_seed_path = race_dir.join("stratum").join("pq_identity.seed");
+    assert_eq!(
+        std::fs::read(&race_seed_path).expect("read raced seed"),
+        results[0].to_vec()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&race_seed_path)
+            .expect("stat raced seed")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "raced seed file must be owner-only 0600");
+    }
+    // Verify no leftover `.tmp` files remain in stratum dir!
+    for entry in std::fs::read_dir(race_dir.join("stratum")).expect("read stratum dir") {
+        let name = entry.expect("dir entry").file_name();
+        assert!(
+            !name.to_string_lossy().ends_with(".tmp"),
+            "leftover temp file found: {:?}",
+            name
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

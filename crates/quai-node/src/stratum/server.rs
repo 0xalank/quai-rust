@@ -174,15 +174,79 @@ impl Default for StratumConfig {
     }
 }
 
+/// Derive a companion public-key path guaranteed to be distinct from `seed_path`
+/// (even when an operator passes a custom filename ending in `.pub`).
+pub fn pq_identity_pub_path(seed_path: &std::path::Path) -> std::path::PathBuf {
+    if seed_path.extension().and_then(|e| e.to_str()) == Some("seed") {
+        let candidate = seed_path.with_extension("pub");
+        if candidate != seed_path {
+            return candidate;
+        }
+    }
+    let mut os = seed_path.as_os_str().to_os_string();
+    os.push(".pub");
+    std::path::PathBuf::from(os)
+}
+
+fn parse_pq_identity_seed_bytes(
+    path: &std::path::Path,
+    raw: &[u8],
+) -> Result<[u8; 32], String> {
+    if raw.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(raw);
+        return Ok(arr);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        format!(
+            "decode pq stratum identity {}: expected 32 raw bytes or 64-char hex",
+            path.display()
+        )
+    })?;
+    let decoded = quai_primitives::decode_hex(text.trim())
+        .map_err(|e| format!("decode hex pq stratum identity {}: {e}", path.display()))?;
+    decoded
+        .try_into()
+        .map_err(|_| format!("pq stratum identity {} must decode to 32 bytes", path.display()))
+}
+
+fn sync_parent_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let dir = std::fs::File::open(parent)?;
+            dir.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_tmp_path(base: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{}.{}.{}.{tag}.tmp", std::process::id(), nanos, seq));
+    std::path::PathBuf::from(os)
+}
+
 /// Load or atomically generate a persistent 32-byte `ML-DSA-44` pool identity seed
-/// at `override_path` or `<datadir>/stratum/pq_identity.seed` (mode `0600` on Unix),
-/// and write the hex-encoded 1,312-byte public key beside it (`pq_identity.pub`) so
-/// miners can pin the pool identity stably across restarts.
+/// at `override_path` or `<datadir>/stratum/pq_identity.seed` and write the
+/// hex-encoded 1,312-byte public key to a guaranteed-distinct companion path
+/// (`pq_identity_pub_path`).
+///
+/// First-time creation creates the temporary secret file owner-only (`0600` on
+/// Unix) from the very first syscall, `fsync`s the file, publishes it via
+/// `hard_link` so concurrent initializers can never overwrite an existing seed,
+/// and `fsync`s the parent directory for power-loss durability.
 pub fn load_or_create_pq_identity_seed(
     datadir: &std::path::Path,
     override_path: Option<&std::path::Path>,
     log: &Log,
 ) -> Result<[u8; 32], String> {
+    use std::io::Write;
     let path = match override_path {
         Some(p) => p.to_path_buf(),
         None => datadir.join("stratum").join("pq_identity.seed"),
@@ -190,61 +254,92 @@ pub fn load_or_create_pq_identity_seed(
     let seed = if path.is_file() {
         let raw = std::fs::read(&path)
             .map_err(|e| format!("read pq stratum identity {}: {e}", path.display()))?;
-        if raw.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&raw);
-            arr
-        } else {
-            let text = std::str::from_utf8(&raw).map_err(|_| {
-                format!(
-                    "decode pq stratum identity {}: expected 32 raw bytes or 64-char hex",
-                    path.display()
-                )
-            })?;
-            let decoded = quai_primitives::decode_hex(text.trim()).map_err(|e| {
-                format!("decode hex pq stratum identity {}: {e}", path.display())
-            })?;
-            let arr: [u8; 32] = decoded.try_into().map_err(|_| {
-                format!(
-                    "pq stratum identity {} must decode to 32 bytes",
-                    path.display()
-                )
-            })?;
-            arr
-        }
+        parse_pq_identity_seed_bytes(&path, &raw)?
     } else {
-        let seed = quai_network::pq_transport::ServerIdentity::generate_seed();
+        let generated = quai_network::pq_transport::ServerIdentity::generate_seed();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create pq stratum dir {}: {e}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create pq stratum dir {}: {e}", parent.display()))?;
+            }
         }
-        let tmp = path.with_extension("seed.tmp");
-        std::fs::write(&tmp, seed)
-            .map_err(|e| format!("write pq stratum identity {}: {e}", tmp.display()))?;
+        let tmp = unique_tmp_path(&path, "seed");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("chmod pq stratum identity {}: {e}", tmp.display()))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| format!("persist pq stratum identity {}: {e}", path.display()))?;
-        log.info(&format!(
-            "stratum: generated persistent ML-DSA-44 pool identity at {}",
-            path.display()
-        ));
-        seed
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create pq stratum temp {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(&generated).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write pq stratum temp {}: {e}", tmp.display()));
+        }
+        drop(f);
+
+        // Publish atomically without ever clobbering an existing seed under concurrency.
+        match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp);
+                if let Err(e) = sync_parent_dir(&path) {
+                    log.warn(&format!(
+                        "stratum: could not fsync parent dir for {}: {e}",
+                        path.display()
+                    ));
+                }
+                log.info(&format!(
+                    "stratum: generated persistent ML-DSA-44 pool identity at {}",
+                    path.display()
+                ));
+                generated
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                let raw = std::fs::read(&path).map_err(|re| {
+                    format!(
+                        "read concurrently-created pq stratum identity {}: {re}",
+                        path.display()
+                    )
+                })?;
+                parse_pq_identity_seed_bytes(&path, &raw)?
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(
+                    "persist pq stratum identity {}: {e}",
+                    path.display()
+                ));
+            }
+        }
     };
 
-    // Write/refresh companion public-key pin file (`<stem>.pub`) with hex-encoded ML-DSA-44 PK.
-    let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
-    let pk_hex = quai_primitives::encode_hex(&id.public_key_bytes());
-    let pub_path = path.with_extension("pub");
-    if let Err(e) = std::fs::write(&pub_path, format!("{pk_hex}\n")) {
-        log.warn(&format!(
-            "stratum: could not write PQ pool public key {}: {e}",
-            pub_path.display()
-        ));
+    // Write/refresh companion public-key pin file atomically to a strictly distinct path.
+    let pub_path = pq_identity_pub_path(&path);
+    if pub_path != path {
+        let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
+        let pk_hex = quai_primitives::encode_hex(&id.public_key_bytes());
+        let pub_tmp = unique_tmp_path(&pub_path, "pub");
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pub_tmp)
+            .and_then(|mut f| {
+                f.write_all(format!("{pk_hex}\n").as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|_| std::fs::rename(&pub_tmp, &pub_path))
+            .and_then(|_| sync_parent_dir(&pub_path));
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&pub_tmp);
+            log.warn(&format!(
+                "stratum: could not write PQ pool public key {}: {e}",
+                pub_path.display()
+            ));
+        }
     }
     Ok(seed)
 }

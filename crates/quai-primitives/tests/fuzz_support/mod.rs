@@ -1,7 +1,7 @@
 //! Deterministic fuzz-style harness for stable Rust. Shared by integration
 //! tests through `#[path]`. It has a splitmix64 generator, byte mutators, a
 //! per-thread peak-allocation counter, and a fixture hex corpus reader.
-#![allow(dead_code)]
+#![allow(dead_code, unsafe_code)]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};

@@ -123,6 +123,8 @@ Run options:
   --stratum-sha-addr <ADDR|off>     SHA-256d Stratum address (default: 0.0.0.0:3333)
   --stratum-scrypt-addr <ADDR|off>  Scrypt Stratum address (default: 0.0.0.0:3334)
   --stratum-kawpow-addr <ADDR|off>  KAWPOW Stratum address (default: 0.0.0.0:3335)
+  --stratum-pq-kawpow-addr <ADDR|off>  Authenticated PQ-hybrid KAWPOW Stratum address (default: off)
+  --stratum-pq-identity-file <PATH>    Persistent ML-DSA-44 pool identity seed file (default: <datadir>/stratum/pq_identity.seed)
   --stratum-api-addr <ADDR|off>     Pool dashboard HTTP/WS address (default: 0.0.0.0:3336)
   --stratum-name <STR>  Pool display name in the dashboard API
   --stratum-pool-tag <STR>  Coinbase pool tag embedded in donor templates
@@ -197,8 +199,8 @@ txpool.enabled, txpool.sharing_clients, txpool.sync_tx_with_return,
 miner.enabled, miner.coinbase, miner.extra, miner.gas_limit, miner.gas_price,
 miner.lockup_byte, miner.preference,
 stratum.enabled, stratum.sha_addr, stratum.scrypt_addr, stratum.kawpow_addr,
-stratum.api_addr, stratum.name, stratum.pool_tag, stratum.no_vardiff,
-stratum.proxy_protocol, stratum.api_ws_origins.
+stratum.pq_kawpow_addr, stratum.pq_identity_file, stratum.api_addr, stratum.name,
+stratum.pool_tag, stratum.no_vardiff, stratum.proxy_protocol, stratum.api_ws_origins.
 
 Exit status: 0 all checks passed, 1 a check failed, 2 usage or setup error,
 130 or 143 stopped by SIGINT or SIGTERM.
@@ -440,6 +442,8 @@ struct Flags {
     stratum_sha_addr: Option<String>,
     stratum_scrypt_addr: Option<String>,
     stratum_kawpow_addr: Option<String>,
+    stratum_pq_kawpow_addr: Option<String>,
+    stratum_pq_identity_file: Option<PathBuf>,
     stratum_api_addr: Option<String>,
     stratum_name: Option<String>,
     stratum_pool_tag: Option<String>,
@@ -448,6 +452,8 @@ struct Flags {
     stratum_api_ws_origins: Option<Vec<String>>,
     stratum_auth_token: Option<String>,
     stratum_subshares: bool,
+    // Local devnet prefund
+    dev_fund: Vec<quai_primitives::transaction::Address>,
 }
 const REPLAY_ONLY: &[&str] = &["--state", "--store", "--resume", "--no-report", "--pow-dag"];
 const RUN_ONLY: &[&str] = &[
@@ -466,6 +472,7 @@ const RUN_ONLY: &[&str] = &[
     "--index-address-utxos",
     "--prune-blocks",
     "--p2p-relay-service",
+    "--dev-fund",
 ];
 const RUN_AND_LIGHT: &[&str] = &[
     "--rpc-listen",
@@ -486,6 +493,8 @@ const RUN_AND_LIGHT: &[&str] = &[
     "--stratum-sha-addr",
     "--stratum-scrypt-addr",
     "--stratum-kawpow-addr",
+    "--stratum-pq-kawpow-addr",
+    "--stratum-pq-identity-file",
     "--stratum-api-addr",
     "--stratum-name",
     "--stratum-pool-tag",
@@ -575,11 +584,14 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 | "--stratum-sha-addr"
                 | "--stratum-scrypt-addr"
                 | "--stratum-kawpow-addr"
+                | "--stratum-pq-kawpow-addr"
+                | "--stratum-pq-identity-file"
                 | "--stratum-api-addr"
                 | "--stratum-name"
                 | "--stratum-pool-tag"
                 | "--stratum-api-ws-origins"
                 | "--stratum-auth-token"
+                | "--dev-fund"
         );
         let value = if takes_value {
             match inline {
@@ -732,6 +744,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--stratum-sha-addr" => f.stratum_sha_addr = Some(v),
             "--stratum-scrypt-addr" => f.stratum_scrypt_addr = Some(v),
             "--stratum-kawpow-addr" => f.stratum_kawpow_addr = Some(v),
+            "--stratum-pq-kawpow-addr" => f.stratum_pq_kawpow_addr = Some(v),
+            "--stratum-pq-identity-file" => f.stratum_pq_identity_file = Some(PathBuf::from(v)),
             "--stratum-api-addr" => f.stratum_api_addr = Some(v),
             "--stratum-name" => f.stratum_name = Some(v),
             "--stratum-pool-tag" => f.stratum_pool_tag = Some(v),
@@ -740,6 +754,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--stratum-api-ws-origins" => f.stratum_api_ws_origins = Some(parse_csv(&v)),
             "--stratum-auth-token" => f.stratum_auth_token = Some(v),
             "--stratum-subshares" => f.stratum_subshares = true,
+            "--dev-fund" => f.dev_fund.push(parse_address("--dev-fund", &v)?),
             "--checkpoint-every" | "--commit-every" => {
                 let n: u64 = number(&flag, &v)?;
                 if n == 0 {
@@ -976,6 +991,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     .filter(|t| !t.is_empty()),
                 subshares: f.stratum_subshares
                     || config.flag("stratum.subshares")?.unwrap_or(false),
+                pq_kawpow_addr: match f
+                    .stratum_pq_kawpow_addr
+                    .or(config.text("stratum.pq_kawpow_addr")?)
+                {
+                    Some(v) => off(v),
+                    None => default_stratum.pq_kawpow_addr,
+                },
+                pq_identity_file: f.stratum_pq_identity_file.or(config
+                    .text("stratum.pq_identity_file")?
+                    .map(PathBuf::from)),
                 ..default_stratum
             };
             let o = crate::node::Options {
@@ -1062,7 +1087,11 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 builder_rpc,
                 stratum,
                 txpool: txpool.clone(),
+                dev_fund: f.dev_fund,
             };
+            if !o.dev_fund.is_empty() && o.network != "local" {
+                return Err("--dev-fund is only permitted with --network local".into());
+            }
             if !o.store && o.rpc_listen.is_some() {
                 return Err(
                     "--no-store needs --rpc-listen off: the RPC serves the block store".into(),
@@ -1160,6 +1189,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     .filter(|t| !t.is_empty()),
                 subshares: f.stratum_subshares
                     || config.flag("stratum.subshares")?.unwrap_or(false),
+                pq_kawpow_addr: match f
+                    .stratum_pq_kawpow_addr
+                    .or(config.text("stratum.pq_kawpow_addr")?)
+                {
+                    Some(v) => off(v),
+                    None => default_stratum.pq_kawpow_addr,
+                },
+                pq_identity_file: f.stratum_pq_identity_file.or(config
+                    .text("stratum.pq_identity_file")?
+                    .map(PathBuf::from)),
                 ..default_stratum
             };
             Command::Light(crate::light::LightOptions {

@@ -15,6 +15,7 @@ pub mod muhash;
 pub mod qi_settlement;
 pub mod settlement;
 pub mod utxo;
+pub mod utxo_merkle;
 
 pub mod incoming;
 
@@ -22,6 +23,7 @@ pub mod historical;
 
 pub mod state_image;
 
+#[cfg(feature = "store")]
 pub mod state_store;
 
 pub mod state_error;

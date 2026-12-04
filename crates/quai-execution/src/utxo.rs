@@ -3,6 +3,7 @@
 use crate::{
     muhash::MuHash,
     qi::{OutPoint, ReadError, Utxo, UtxoView, DENOMINATIONS},
+    utxo_merkle::{UtxoInclusionProof, UtxoMerkleAccumulator},
 };
 use quai_primitives::{transaction::keccak, trie, Hash};
 use std::{
@@ -24,6 +25,7 @@ pub(crate) trait Reader: Send + Sync + std::fmt::Debug {
 #[derive(Clone, Debug)]
 enum Base {
     Memory(Arc<BTreeMap<OutPoint, Utxo>>),
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     Stored(Arc<dyn Reader>),
 }
 impl Default for Base {
@@ -48,6 +50,9 @@ pub struct UtxoState {
     raw_count: u64,
     committed_size: u64,
     set: MuHash,
+    /// Opt-in fork-gated post-quantum hash-only UTXO Merkle accumulator
+    /// (`None` on `colosseum` mainnet so MuHash3072 parity and memory stay untouched).
+    pq_merkle: Option<UtxoMerkleAccumulator>,
 }
 fn magnitude(v: &[u8]) -> &[u8] {
     &v[v.iter().position(|b| *b != 0).unwrap_or(v.len())..]
@@ -98,8 +103,10 @@ impl UtxoState {
             committed_size,
             set: MuHash::from_bytes(accumulator)?,
             changes: Default::default(),
+            pq_merkle: None,
         })
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn from_reader(
         reader: Arc<dyn Reader>,
         raw_count: u64,
@@ -112,7 +119,36 @@ impl UtxoState {
             raw_count,
             committed_size,
             set: MuHash::from_bytes(accumulator)?,
+            pq_merkle: None,
         })
+    }
+    /// Enable fork-gated post-quantum hash-only Keccak-256 Merkle accumulation on
+    /// this `UtxoState` (populates from existing in-memory entries if any).
+    pub fn enable_pq_merkle(&mut self) -> Result<(), ReadError> {
+        if self.pq_merkle.is_some() {
+            return Ok(());
+        }
+        let mut acc = UtxoMerkleAccumulator::new();
+        let entries = self.materialize()?;
+        for (p, v) in entries.iter() {
+            acc.add(utxo_hash(*p, v));
+        }
+        self.pq_merkle = Some(acc);
+        Ok(())
+    }
+    /// Returns the hash-only UTXO Merkle root when PQ Merkle mode is active.
+    pub fn pq_merkle_root(&self) -> Option<Hash> {
+        self.pq_merkle.as_ref().map(UtxoMerkleAccumulator::root)
+    }
+    /// Generate a compact stateless UTXO inclusion proof when PQ Merkle mode is active.
+    pub fn prove_utxo(&self, p: &OutPoint) -> Result<Option<UtxoInclusionProof>, ReadError> {
+        let Some(acc) = self.pq_merkle.as_ref() else {
+            return Ok(None);
+        };
+        let Some(v) = self.get(p)? else {
+            return Ok(None);
+        };
+        Ok(acc.prove(&utxo_hash(*p, &v)))
     }
     pub fn is_lazy(&self) -> bool {
         matches!(self.base, Base::Stored(_))
@@ -165,6 +201,7 @@ impl UtxoState {
         }
         Ok(Cow::Owned(entries))
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn changed_points(&self, other: &Self) -> Result<BTreeSet<OutPoint>, ReadError> {
         match (&self.base, &other.base) {
             (Base::Memory(a), Base::Memory(b)) => {
@@ -223,10 +260,16 @@ impl UtxoState {
     }
     pub fn add_auxiliary_hash(&mut self, h: Hash) {
         self.set.add(&h);
+        if let Some(acc) = self.pq_merkle.as_mut() {
+            acc.add(h);
+        }
         self.committed_size = self.committed_size.wrapping_add(1);
     }
     pub fn remove_auxiliary_hash(&mut self, h: Hash) {
         self.set.remove(&h);
+        if let Some(acc) = self.pq_merkle.as_mut() {
+            acc.remove(&h);
+        }
         self.committed_size = self.committed_size.wrapping_sub(1);
     }
     pub fn create_raw(&mut self, p: OutPoint, v: Utxo) -> Result<(), ReadError> {

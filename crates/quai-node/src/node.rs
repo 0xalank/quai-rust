@@ -83,6 +83,8 @@ pub struct Options {
     pub stratum: crate::stratum::StratumConfig,
     /// The transaction pool (with state only).
     pub txpool: crate::cli::TxpoolOptions,
+    /// Local devnet pre-funded addresses (`--network local --dev-fund <ADDR>` only).
+    pub dev_fund: Vec<quai_primitives::transaction::Address>,
 }
 
 /// SIGINT and SIGTERM set `stop`; the code is 130 or 143. A second signal
@@ -279,22 +281,27 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         .iter()
         .map(|p| p.parse::<Multiaddr>().map_err(|e| format!("peer {p}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    if o.public {
+    // Standalone `--network local` devnet mode when no peers are supplied.
+    let local_standalone = o.network == "local" && peer_addrs.is_empty();
+    if !o.dev_fund.is_empty() && o.network != "local" {
+        return Err("--dev-fund is only permitted with --network local".into());
+    }
+    if o.public && !local_standalone {
         peers::public_allowed().map_err(|e| format!("public peers: {e}"))?;
     }
-    if !o.public && peer_addrs.is_empty() {
+    if !o.public && peer_addrs.is_empty() && !local_standalone {
         return Err("no peers: give --peer or allow public peers".into());
     }
     let node = {
         let _guard = runtime.enter();
-        let policy = if o.public {
+        let policy = if o.public && !local_standalone {
             DialPolicy::Public
         } else {
             DialPolicy::Loopback
         };
         // Gossip needs the public profile: listening, go-quai's validators
         // and relay; publishing turns on when requested or when mining/Stratum runs.
-        let mut config = if o.gossip && o.public {
+        let mut config = if o.gossip && o.public && !local_standalone {
             NetConfig::public(0)
         } else {
             NetConfig::read_only(policy)
@@ -303,6 +310,13 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         config.slice = o.slice;
         config.relay_server = o.p2p_relay_service;
         config.publish = o.p2p_publish || o.miner.enabled || o.stratum.enabled;
+        if local_standalone && o.p2p_publish {
+            if let Ok(addr) = "/ip4/127.0.0.1/tcp/0".parse() {
+                config.listen = vec![addr];
+            }
+            config.serve = true;
+            config.genesis_check = false;
+        }
         let key = load_or_create_p2p_key(&o.datadir, log)?;
         Arc::new(PublicNode::launch(config, key).map_err(|e| format!("p2p: {e}"))?)
     };
@@ -386,6 +400,9 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
     };
     let mut processor = Processor::open(chain.clone(), settings, None, started)?;
     processor.set_stop_flag(stop.clone());
+    if local_standalone {
+        processor.bootstrap_local_devnet(&o.dev_fund, log)?;
+    }
     sync_gossip_heads(&mut processor, &node);
     let start = processor.start();
     let heads = processor.heads().map(|h| h.unwrap_or_default());
@@ -540,6 +557,27 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             chain.location(),
         )));
     }
+    // Resolve persistent PQ Stratum ML-DSA-44 pool identity before admin_nodeInfo & Stratum start
+    // so miners can pin a stable pool key across restarts and discover it via admin_nodeInfo.
+    let mut resolved_stratum = o.stratum.clone();
+    if resolved_stratum.enabled
+        && resolved_stratum.pq_kawpow_addr.is_some()
+        && resolved_stratum.pq_identity_seed.is_none()
+    {
+        resolved_stratum.pq_identity_seed = Some(crate::stratum::load_or_create_pq_identity_seed(
+            &o.datadir,
+            resolved_stratum.pq_identity_file.as_deref(),
+            log,
+        )?);
+    }
+    let pq_bound_addr: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(
+        resolved_stratum.pq_kawpow_addr.clone(),
+    ));
+    let pq_server_pk_hex = resolved_stratum.pq_identity_seed.map(|seed| {
+        let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
+        quai_primitives::encode_hex(&id.public_key_bytes())
+    });
+
     // net_peerCount, admin_nodeInfo, admin_peers and eth_syncing read live node state.
     if let Some((_, live)) = &live_view {
         {
@@ -595,7 +633,9 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             }
             .to_string();
             let coinbase_hex = o.miner.coinbase.map(|c| quai_primitives::encode_hex(&c));
-            let stratum_cfg = o.stratum.clone();
+            let stratum_cfg = resolved_stratum.clone();
+            let pq_bound_addr_c = pq_bound_addr.clone();
+            let pq_server_pk_hex_c = pq_server_pk_hex.clone();
             let prune_blocks = o.prune_blocks;
             let p2p_publish = o.p2p_publish || mining_enabled;
             let p2p_relay_service = o.p2p_relay_service;
@@ -652,6 +692,8 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                             "shaAddr": stratum_cfg.sha_addr,
                             "scryptAddr": stratum_cfg.scrypt_addr,
                             "kawpowAddr": stratum_cfg.kawpow_addr,
+                            "pqKawpowAddr": pq_bound_addr_c.lock().ok().and_then(|g| g.clone()),
+                            "pqServerPubKey": pq_server_pk_hex_c,
                             "apiAddr": stratum_cfg.api_addr,
                         },
                     },
@@ -758,53 +800,105 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             }
         }
     }
-    let _stratum_handle = if o.stratum.enabled {
+    let _stratum_handle = if resolved_stratum.enabled {
         let Some(m) = miner.clone() else {
             return Err("--stratum requires a block store (do not combine with --no-store)".into());
         };
-        let srv = crate::stratum::StratumServer::new(o.stratum.clone(), m, stop.clone(), *log);
-        Some(runtime.block_on(srv.start())?)
+        let srv = crate::stratum::StratumServer::new(resolved_stratum.clone(), m, stop.clone(), *log);
+        let handle = runtime.block_on(srv.start())?;
+        if let Some(bound) = handle.pq_kawpow_addr {
+            if let Ok(mut guard) = pq_bound_addr.lock() {
+                *guard = Some(bound.to_string());
+            }
+        }
+        Some(handle)
     } else {
         None
     };
-    let mut source = PeerSource::start(
-        runtime.handle(),
-        node.clone(),
-        peers::Options {
-            start,
-            heads,
-            genesis: chain.genesis_hash(),
-            to: o.to,
-            margin: o.margin,
-            max_peers: o.max_peers,
-            inflight: 3,
-            peers: peer_addrs,
-            public: o.public,
-            // Only a run that follows the head through gossip hands off;
-            // a run with --to fetches by number up to it.
-            handoff: o.gossip && o.public && o.to.is_none(),
-        },
-        *log,
-    )?;
-    metrics.set_peers(source.status());
-    if let Some(listen) = &o.metrics_listen {
-        let listener = runtime
-            .block_on(tokio::net::TcpListener::bind(listen))
-            .map_err(|e| format!("metrics listen {listen}: {e}"))?;
+    let mut result = if local_standalone {
+        let coinbase = o.miner.coinbase.unwrap_or_else(|| {
+            let mut c = [0u8; 20];
+            c[0] = chain.spec().address_prefix();
+            c[19] = 1;
+            c
+        });
         log.info(&format!(
-            "metrics: Prometheus text on http://{}/metrics",
-            listener.local_addr().map_err(|e| e.to_string())?
+            "local devnet: ready at head #{} (QIP-A PQ precompiles active)",
+            processor.heads()[2].map_or(0, |(_, n)| n)
         ));
-        runtime.spawn(metrics::serve(listener, metrics.clone(), shutdown()));
-    }
-    runtime.spawn(metrics::sample(metrics.clone(), stop.clone()));
-    // Validate on this thread until the source ends, a check fails or a
-    // signal arrives.
-    let mut result = processor.run(&mut source, log);
-    drop(source);
+        let mut loop_res: Result<(), String> = Ok(());
+        while !stop.load(Ordering::Relaxed) {
+            if let Some((view, _)) = &live_view {
+                let mut pending_txs = Vec::new();
+                if let Some(content) = quai_rpc::view::ChainView::pool_content(view.as_ref(), None)
+                {
+                    for (_addr, list) in content.pending {
+                        for ptx in list {
+                            pending_txs.push(ptx.tx);
+                        }
+                    }
+                }
+                if !pending_txs.is_empty() {
+                    match processor.seal_local_block(&pending_txs, coinbase, log) {
+                        Ok(Some(_)) => {
+                            if let Some(m) = &miner {
+                                m.notify_new_head();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            log.warn(&format!("local devnet seal error: {e}"));
+                            loop_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        loop_res
+    } else {
+        let mut source = PeerSource::start(
+            runtime.handle(),
+            node.clone(),
+            peers::Options {
+                start,
+                heads,
+                genesis: chain.genesis_hash(),
+                to: o.to,
+                margin: o.margin,
+                max_peers: o.max_peers,
+                inflight: 3,
+                peers: peer_addrs,
+                public: o.public,
+                // Only a run that follows the head through gossip hands off;
+                // a run with --to fetches by number up to it.
+                handoff: o.gossip && o.public && o.to.is_none(),
+            },
+            *log,
+        )?;
+        metrics.set_peers(source.status());
+        if let Some(listen) = &o.metrics_listen {
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind(listen))
+                .map_err(|e| format!("metrics listen {listen}: {e}"))?;
+            log.info(&format!(
+                "metrics: Prometheus text on http://{}/metrics",
+                listener.local_addr().map_err(|e| e.to_string())?
+            ));
+            runtime.spawn(metrics::serve(listener, metrics.clone(), shutdown()));
+        }
+        runtime.spawn(metrics::sample(metrics.clone(), stop.clone()));
+        // Validate on this thread until the source ends, a check fails or a
+        // signal arrives.
+        let r = processor.run(&mut source, log);
+        drop(source);
+        r
+    };
     sync_gossip_heads(&mut processor, &node);
     // At the peers' head: follow it through gossip.
-    if result.is_ok()
+    if !local_standalone
+        && result.is_ok()
         && o.gossip
         && o.public
         && processor.summary().end == End::Complete

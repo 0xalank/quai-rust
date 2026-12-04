@@ -93,6 +93,7 @@ fn unavailable(error: impl std::fmt::Display) -> ReadError {
     ReadError::Unavailable(error.to_string())
 }
 impl EtxState {
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn from_reader(
         oldest: u64,
         newest: u64,
@@ -401,6 +402,7 @@ impl EtxState {
         self.oldest = next;
         Ok(Some(entry.transaction.as_ref().clone()))
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn changed_slots(&self, other: &Self) -> Result<BTreeSet<u64>, ReadError> {
         match (&self.base, &other.base) {
             (None, None) => {}
@@ -416,6 +418,7 @@ impl EtxState {
             .copied()
             .collect())
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn changed_auxiliary(&self, other: &Self) -> Result<BTreeSet<Vec<u8>>, ReadError> {
         match (&self.base, &other.base) {
             (None, None) => {}

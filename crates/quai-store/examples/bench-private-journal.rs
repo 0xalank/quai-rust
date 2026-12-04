@@ -1,4 +1,5 @@
 //! Fixed private journal switches. Gross allocation sampling is a separate run.
+#![allow(unsafe_code)]
 use quai_store::journal::{Checkpoint, ScratchJournal};
 use std::{
     alloc::{GlobalAlloc, Layout, System},

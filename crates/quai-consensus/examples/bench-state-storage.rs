@@ -1,4 +1,5 @@
 //! Same fixed hierarchy workload with an explicit image/database storage choice.
+#![allow(unsafe_code)]
 use quai_consensus::{
     economics,
     history::{History, Record},

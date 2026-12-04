@@ -1,4 +1,5 @@
 //! Fixed synthetic ETX/lockup parent, point updates and one durable commit.
+#![allow(unsafe_code)]
 use quai_execution::{
     evm::{state::World, word::Word},
     lockup::{Key, Lockup},

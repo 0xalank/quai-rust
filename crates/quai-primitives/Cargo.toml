@@ -5,13 +5,23 @@ edition = "2021"
 publish = false
 license = "GPL-3.0-only"
 
+[features]
+default = ["c-secp256k1"]
+# Optional C libsecp256k1 ECDSA recovery acceleration. Disable for pure-Rust
+# stateless zkVM guest builds (falls back cleanly to pure-Rust `k256`).
+c-secp256k1 = ["dep:secp256k1"]
+
 [dependencies]
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
 blake3 = { version = "=1.8.7", default-features = false, features = ["std", "pure"] }
+fips203 = { version = "=0.4.3", default-features = false, features = ["ml-kem-768"] }
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
+hkdf = { version = "=0.12.4", default-features = false }
 prost = "=0.14.4"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
-k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa", "schnorr", "std"] }
-secp256k1 = { version = "=0.33.1", default-features = false, features = ["std", "recovery"] }
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdh", "ecdsa", "schnorr", "std"] }
+secp256k1 = { version = "=0.33.1", default-features = false, features = ["std", "recovery"], optional = true }
 sha3 = { version = "=0.10.8", default-features = false, features = ["std"] }
 sha2 = { version = "=0.10.9", default-features = false, features = ["std"] }
 

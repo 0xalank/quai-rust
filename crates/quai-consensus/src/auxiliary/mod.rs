@@ -8,7 +8,7 @@ use quai_primitives::{
     schema::block::{ProtoAuxPow, ProtoAuxTemplate},
     Hash,
 };
-pub use quorum::Quorum;
+pub use quorum::{HybridQuorum, Quorum};
 #[derive(Clone, Debug)]
 pub struct Auxiliary {
     wire: ProtoAuxPow,
@@ -67,6 +67,45 @@ impl Auxiliary {
         quorum: &Quorum,
     ) -> Result<Admission, Error> {
         self.admit_policy(quai_seal, quai_time, quorum, false)
+    }
+    /// Fork-gated hybrid `MuSig2 + ML-DSA-65` AuxPoW admission:
+    /// - When `pq_consensus_active == false` (all `colosseum` mainnet blocks):
+    ///   executes legacy `Quorum` verification identically to `admit`.
+    /// - When `pq_consensus_active == true` (`--network local` PQ consensus fork):
+    ///   verifies classical bindings AND requires a valid 6,685-byte 2-of-3
+    ///   `HybridQuorumSignature` passing both `MuSig2` and both `ML-DSA-65` checks.
+    pub fn admit_hybrid(
+        &self,
+        quai_seal: Hash,
+        quai_time: u64,
+        quorum: &HybridQuorum,
+        hybrid_signature: Option<&[u8]>,
+        pq_consensus_active: bool,
+    ) -> Result<Admission, Error> {
+        if !pq_consensus_active {
+            return self.admit(quai_seal, quai_time, quorum.classical());
+        }
+        let h = self.header();
+        let c = coinbase::Coinbase::decode(self.transaction())?;
+        if u32::from_le_bytes(crate::slice::array(&h[68..72])?) < c.signature_time
+            || quai_time < u64::from(c.signature_time)
+        {
+            return Err(Error::Invalid("auxiliary signature time"));
+        }
+        self.verify_binding(quai_seal)?;
+        let template = self.template()?;
+        let template_hash = auxiliary::template_hash(&template);
+        let sig_bytes = hybrid_signature.ok_or(Error::Invalid("missing hybrid quorum signature"))?;
+        if !quorum.verify_hybrid(template_hash, sig_bytes) {
+            return Err(Error::Invalid("auxiliary hybrid quorum signature"));
+        }
+        Ok(Admission {
+            quai_seal,
+            template_hash,
+            pow_id: self.id(),
+            signature_time: c.signature_time,
+            signature_verified: true,
+        })
     }
     /// Historical consensus exception, available only to the inclusion pipeline.
     pub(crate) fn admit_inclusion(

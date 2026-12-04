@@ -156,6 +156,7 @@ impl VectorView {
             transaction_hash: Some([0; 32]),
             eligible_slices: Some(fixed(&c["eligible_slices"])),
             delete_empty: true,
+            pq_precompiles: false,
         };
         Self {
             head,

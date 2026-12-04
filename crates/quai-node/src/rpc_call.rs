@@ -89,7 +89,10 @@ pub fn run_cancellable(
             &request.access_list,
             request.from,
             to,
-            &message::precompiles(block.location),
+            &message::precompiles_with_pq(
+                block.location,
+                environment.pq_precompiles,
+            ),
         ))
     } else {
         None
@@ -238,5 +241,6 @@ fn environment(view: &ExportView, block: &BlockData) -> Result<Environment, Call
         transaction_hash: Some([0; 32]),
         eligible_slices: Some(eligible),
         delete_empty: true,
+        pq_precompiles: view.chain().spec().forks.pq_precompiles_active(block.number),
     })
 }

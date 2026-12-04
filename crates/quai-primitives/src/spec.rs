@@ -104,6 +104,12 @@ pub struct ForkSchedule {
     pub lockup_start: u64,
     /// params.StateRepairForkBlock (prime terminus; u64::MAX leaves it disabled).
     pub state_repair: u64,
+    /// QIP-A post-quantum EVM precompiles (0x0100 ML-DSA-44, 0x0101 ML-DSA-65,
+    /// 0x0102 SLH-DSA-128s) activation height (zone; u64::MAX disables on mainnet).
+    pub pq_precompiles: u64,
+    /// QIP-B post-quantum consensus upgrades (Keccak-256 UTXO Merkle accumulator
+    /// and hybrid MuSig2 + ML-DSA-65 AuxPoW quorum; prime; u64::MAX disables on mainnet).
+    pub pq_consensus: u64,
 }
 
 /// The fork schedule of go-quai v0.57.0 (params/protocol_params.go).
@@ -142,10 +148,30 @@ impl ForkSchedule {
         max_code_size: 3_490_000,
         lockup_start: 2 * BLOCKS_PER_MONTH,
         state_repair: u64::MAX,
+        pq_precompiles: u64::MAX,
+        pq_consensus: u64::MAX,
+    };
+    /// Local devnet fork schedule with QIP-A PQ precompiles and QIP-B PQ
+    /// consensus rules active from genesis. Never used on mainnet/testnets.
+    pub const LOCAL_PQ: Self = Self {
+        pq_precompiles: 0,
+        pq_consensus: 0,
+        ..Self::GO_QUAI_V0_57_0
     };
     /// params.StateRepairActive(primeHeight): disabled while `state_repair == u64::MAX`.
     pub const fn state_repair_active(&self, prime: u64) -> bool {
         self.state_repair != u64::MAX && prime >= self.state_repair
+    }
+    /// True when QIP-A post-quantum EVM precompiles (0x0100..=0x0102) are active
+    /// at `zone` height. Always false on `colosseum` (`pq_precompiles == u64::MAX`).
+    pub const fn pq_precompiles_active(&self, zone: u64) -> bool {
+        self.pq_precompiles != u64::MAX && zone >= self.pq_precompiles
+    }
+    /// True when QIP-B post-quantum consensus rules (hash-only UTXO Merkle
+    /// accumulator and hybrid MuSig2 + ML-DSA-65 AuxPoW quorum) are active at
+    /// `prime` height. Always false on `colosseum` (`pq_consensus == u64::MAX`).
+    pub const fn pq_consensus_active(&self, prime: u64) -> bool {
+        self.pq_consensus != u64::MAX && prime >= self.pq_consensus
     }
     /// Last prime terminus of the ProgPoW grace period (inclusive):
     /// KawPowForkBlock + KawPowTransitionPeriod.
@@ -515,6 +541,17 @@ impl ChainSpec {
         spec.genesis.nonce = 0;
         spec.genesis.extra = vec![];
         spec
+    }
+    /// Local devnet chain spec with QIP-A PQ precompiles and QIP-B PQ consensus
+    /// fork gates active from genesis.
+    pub fn local_pq() -> Self {
+        Self::local_default().with_pq_forks()
+    }
+    /// Return a copy of this spec with QIP-A and QIP-B post-quantum forks enabled
+    /// from height 0 (for `--network local` / PQ devnet profiles only).
+    pub fn with_pq_forks(mut self) -> Self {
+        self.forks = ForkSchedule::LOCAL_PQ;
+        self
     }
     /// Override the slice `[region, zone]` on this spec.
     pub fn with_location(mut self, location: [u8; 2]) -> Result<Self, String> {

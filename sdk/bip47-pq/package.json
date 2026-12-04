@@ -1,0 +1,22 @@
+{
+  "name": "@quai/bip47-pq",
+  "version": "0.1.0",
+  "description": "Zero-hardfork Quai Qi Payment Codes v2 (Hybrid secp256k1 + ML-KEM-768 + HKDF-SHA3-256 ML-DSA-44)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsx --test test/vectors.test.ts"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.8.1",
+    "@noble/hashes": "^1.7.1",
+    "@noble/post-quantum": "^0.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

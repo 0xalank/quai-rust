@@ -138,6 +138,15 @@ pub struct StratumConfig {
     /// Propagate D/128 KawPoW sub-shares onto workshare gossip so solo/home miners
     /// can broadcast local RPC transactions without waiting for a full workshare.
     pub subshares: bool,
+    /// Optional authenticated post-quantum hybrid (`X25519 + ML-KEM-768 + ML-DSA-44`)
+    /// KAWPOW Stratum listener address (e.g. `127.0.0.1:3337`). Disabled by default.
+    pub pq_kawpow_addr: Option<String>,
+    /// Optional path to the persistent 32-byte `ML-DSA-44` pool identity seed file
+    /// (defaults to `<datadir>/stratum/pq_identity.seed` when `pq_kawpow_addr` is enabled).
+    pub pq_identity_file: Option<std::path::PathBuf>,
+    /// Optional deterministic 32-byte seed for the PQ Stratum listener's static
+    /// `ML-DSA-44` pool identity (overrides `pq_identity_file` when set programmatically).
+    pub pq_identity_seed: Option<[u8; 32]>,
 }
 
 impl Default for StratumConfig {
@@ -158,8 +167,209 @@ impl Default for StratumConfig {
             ws_origins: vec![],
             auth_token: None,
             subshares: false,
+            pq_kawpow_addr: None,
+            pq_identity_file: None,
+            pq_identity_seed: None,
         }
     }
+}
+
+/// Derive a companion public-key path guaranteed to be distinct from `seed_path`
+/// (even when an operator passes a custom filename ending in `.pub`).
+pub fn pq_identity_pub_path(seed_path: &std::path::Path) -> std::path::PathBuf {
+    if seed_path.extension().and_then(|e| e.to_str()) == Some("seed") {
+        let candidate = seed_path.with_extension("pub");
+        if candidate != seed_path {
+            return candidate;
+        }
+    }
+    let mut os = seed_path.as_os_str().to_os_string();
+    os.push(".pub");
+    std::path::PathBuf::from(os)
+}
+
+fn parse_pq_identity_seed_bytes(
+    path: &std::path::Path,
+    raw: &[u8],
+) -> Result<[u8; 32], String> {
+    if raw.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(raw);
+        return Ok(arr);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        format!(
+            "decode pq stratum identity {}: expected 32 raw bytes or 64-char hex",
+            path.display()
+        )
+    })?;
+    let decoded = quai_primitives::decode_hex(text.trim())
+        .map_err(|e| format!("decode hex pq stratum identity {}: {e}", path.display()))?;
+    decoded
+        .try_into()
+        .map_err(|_| format!("pq stratum identity {} must decode to 32 bytes", path.display()))
+}
+
+/// Resolve the directory containing `path` for `fsync` barriers, normalizing bare
+/// relative filenames (whose `Path::parent()` is `""`) to `"."`.
+pub fn pq_identity_parent_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
+}
+
+/// Issue an OS directory `fsync` barrier for the parent directory of `path`.
+/// Propagates open and sync errors on Unix so callers never report durability on failure.
+pub fn sync_pq_identity_parent_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
+    let parent = pq_identity_parent_dir(path);
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+fn unique_tmp_path(base: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{}.{}.{}.{tag}.tmp", std::process::id(), nanos, seq));
+    std::path::PathBuf::from(os)
+}
+
+/// Load or atomically generate a persistent 32-byte `ML-DSA-44` pool identity seed
+/// at `override_path` or `<datadir>/stratum/pq_identity.seed` and write the
+/// hex-encoded 1,312-byte public key to a guaranteed-distinct companion path
+/// (`pq_identity_pub_path`).
+///
+/// First-time creation creates the temporary secret file owner-only (`0600` on
+/// Unix) from the very first syscall, `fsync`s the file, publishes it via
+/// `hard_link` so concurrent initializers can never overwrite an existing seed,
+/// and issues a fail-closed parent-directory `fsync` (normalizing bare relative
+/// filenames to `"."`).
+pub fn load_or_create_pq_identity_seed(
+    datadir: &std::path::Path,
+    override_path: Option<&std::path::Path>,
+    log: &Log,
+) -> Result<[u8; 32], String> {
+    use std::io::Write;
+    let path = match override_path {
+        Some(p) => p.to_path_buf(),
+        None => datadir.join("stratum").join("pq_identity.seed"),
+    };
+    let seed = if path.is_file() {
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("read pq stratum identity {}: {e}", path.display()))?;
+        parse_pq_identity_seed_bytes(&path, &raw)?
+    } else {
+        let generated = quai_network::pq_transport::ServerIdentity::generate_seed();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create pq stratum dir {}: {e}", parent.display()))?;
+            }
+        }
+        let tmp = unique_tmp_path(&path, "seed");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create pq stratum temp {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(&generated).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write pq stratum temp {}: {e}", tmp.display()));
+        }
+        drop(f);
+
+        // Publish atomically without ever clobbering an existing seed under concurrency.
+        match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp);
+                sync_pq_identity_parent_dir(&path).map_err(|e| {
+                    format!(
+                        "fsync parent dir for pq stratum identity {}: {e}",
+                        path.display()
+                    )
+                })?;
+                log.info(&format!(
+                    "stratum: generated persistent ML-DSA-44 pool identity at {}",
+                    path.display()
+                ));
+                generated
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                sync_pq_identity_parent_dir(&path).map_err(|se| {
+                    format!(
+                        "fsync parent dir for concurrently-created pq stratum identity {}: {se}",
+                        path.display()
+                    )
+                })?;
+                let raw = std::fs::read(&path).map_err(|re| {
+                    format!(
+                        "read concurrently-created pq stratum identity {}: {re}",
+                        path.display()
+                    )
+                })?;
+                parse_pq_identity_seed_bytes(&path, &raw)?
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(
+                    "persist pq stratum identity {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    };
+
+    // Write/refresh companion public-key pin file atomically to a strictly distinct path.
+    let pub_path = pq_identity_pub_path(&path);
+    if pub_path != path {
+        let id = quai_network::pq_transport::ServerIdentity::from_seed(seed);
+        let pk_hex = quai_primitives::encode_hex(&id.public_key_bytes());
+        let expected_contents = format!("{pk_hex}\n");
+        let already_matches = std::fs::read_to_string(&pub_path)
+            .map(|existing| existing == expected_contents)
+            .unwrap_or(false);
+        if !already_matches {
+            let pub_tmp = unique_tmp_path(&pub_path, "pub");
+            let write_res = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pub_tmp)
+                .and_then(|mut f| {
+                    f.write_all(expected_contents.as_bytes())?;
+                    f.sync_all()
+                })
+                .and_then(|_| std::fs::rename(&pub_tmp, &pub_path))
+                .and_then(|_| sync_pq_identity_parent_dir(&pub_path));
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&pub_tmp);
+                return Err(format!(
+                    "persist pq stratum public key {}: {e}",
+                    pub_path.display()
+                ));
+            }
+        }
+    }
+    Ok(seed)
 }
 
 #[derive(Clone)]
@@ -354,6 +564,8 @@ pub struct StratumHandle {
     pub sha_addr: Option<SocketAddr>,
     pub scrypt_addr: Option<SocketAddr>,
     pub kawpow_addr: Option<SocketAddr>,
+    pub pq_kawpow_addr: Option<SocketAddr>,
+    pub pq_server_pk: Option<[u8; quai_network::pq_transport::MLDSA44_PK_LEN]>,
     pub api_addr: Option<SocketAddr>,
     pub stats: Arc<PoolStats>,
     stop: Arc<AtomicBool>,
@@ -455,6 +667,26 @@ impl StratumServer {
             }
             _ => None,
         };
+        let (pq_kawpow_addr, pq_server_pk) = match &self.config.pq_kawpow_addr {
+            Some(addr) if !addr.is_empty() && addr != "off" => {
+                let ln = TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| format!("stratum pq-kawpow listen {addr}: {e}"))?;
+                let local = ln.local_addr().map_err(|e| e.to_string())?;
+                let identity = Arc::new(match self.config.pq_identity_seed {
+                    Some(seed) => quai_network::pq_transport::ServerIdentity::from_seed(seed),
+                    None => quai_network::pq_transport::ServerIdentity::generate(),
+                });
+                let pk = identity.public_key_bytes();
+                self.log.info(&format!(
+                    "stratum: PQ-hybrid KAWPOW (X25519+ML-KEM-768+ML-DSA-44) listening on {local}"
+                ));
+                let srv = self.clone();
+                tokio::spawn(async move { srv.accept_pq_loop(ln, Algo::Kawpow, identity).await });
+                (Some(local), Some(pk))
+            }
+            _ => (None, None),
+        };
         let api_addr = match &self.config.api_addr {
             Some(addr) if !addr.is_empty() && addr != "off" => {
                 let ln = TcpListener::bind(addr)
@@ -484,10 +716,116 @@ impl StratumServer {
             sha_addr,
             scrypt_addr,
             kawpow_addr,
+            pq_kawpow_addr,
+            pq_server_pk,
             api_addr,
             stats: self.stats.clone(),
             stop: self.stop.clone(),
         })
+    }
+
+    async fn accept_pq_loop(
+        self: Arc<Self>,
+        listener: TcpListener,
+        algo: Algo,
+        identity: Arc<quai_network::pq_transport::ServerIdentity>,
+    ) {
+        while !self.stop.load(Ordering::Relaxed) {
+            let accept = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+            let Ok(Ok((stream, peer_addr))) = accept else {
+                continue;
+            };
+            let Ok(permit) = self.conn_permits.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let srv = self.clone();
+            let id = identity.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                srv.handle_pq_conn(stream, peer_addr, algo, id).await;
+            });
+        }
+    }
+
+    async fn handle_pq_conn(
+        self: Arc<Self>,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        algo: Algo,
+        identity: Arc<quai_network::pq_transport::ServerIdentity>,
+    ) {
+        let _ = stream.set_nodelay(true);
+        let hs = tokio::time::timeout(
+            Duration::from_secs(5),
+            quai_network::pq_transport::PqChannel::accept_authenticated(
+                stream,
+                b"quai-stratum-v1",
+                &identity,
+            ),
+        )
+        .await;
+        let Ok(Ok(ch)) = hs else {
+            return;
+        };
+        let (mut pq_reader, mut pq_writer) = ch.into_split();
+
+        let (tx, mut rx) = mpsc::channel::<String>(256);
+        let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let sess = Arc::new(Mutex::new(Session::new(
+            sid,
+            algo,
+            peer_addr.to_string(),
+            self.config.vardiff_enabled,
+            tx,
+        )));
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid, sess.clone());
+
+        let writer = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if pq_writer.send_frame(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let max_len = self.config.max_message_bytes;
+        while !self.stop.load(Ordering::Relaxed) {
+            let read_res = tokio::time::timeout(
+                Duration::from_secs(30),
+                pq_reader.recv_frame_bounded(max_len),
+            )
+            .await;
+            match read_res {
+                Ok(Ok(frame)) => {
+                    let trimmed = std::str::from_utf8(&frame).unwrap_or("").trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    self.handle_message(&sess, trimmed).await;
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sid);
+        let (user, worker, authorized) = {
+            let s = sess.lock().unwrap_or_else(|e| e.into_inner());
+            (s.user.clone(), s.worker_name.clone(), s.authorized)
+        };
+        if authorized {
+            self.stats
+                .worker_disconnected(&user, &worker, algo.as_str());
+        }
+        drop(sess);
+        writer.abort();
     }
 
     async fn accept_loop(self: Arc<Self>, listener: TcpListener, algo: Algo) {
@@ -1231,6 +1569,7 @@ impl StratumServer {
     async fn maintenance_loop(self: Arc<Self>) {
         let mut last_head = self.miner.view().head();
         let mut tpl_rx = self.miner.subscribe_template_updates();
+        let mut soft_rx = self.miner.subscribe_soft_template_updates();
         let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
         let mut maint_tick = tokio::time::interval(Duration::from_secs(5));
 
@@ -1250,6 +1589,11 @@ impl StratumServer {
                         _ => Some(Algo::Sha256),
                     };
                     self.broadcast_all(algo, true, false).await;
+                }
+                Ok(_pq_root) = soft_rx.recv() => {
+                    // Non-disruptive PQ STARK bundle Merkle root hot-swap:
+                    // clean_jobs = false keeps in-flight ASIC/GPU work valid.
+                    self.broadcast_all(None, false, false).await;
                 }
                 _ = maint_tick.tick() => {
                     self.check_stale_and_vardiff().await;

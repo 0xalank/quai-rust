@@ -16,3 +16,7 @@ __pycache__/
 
 # Run output: local evidence only. Scripts still read and write it in place.
 /results/
+/contracts/quantum-vault/out/
+/contracts/quantum-vault/cache/
+/sdk/bip47-pq/node_modules/
+/sdk/bip47-pq/dist/

@@ -27,15 +27,14 @@ const RECORDS: &[[u8; RECORD]] = {
     let magic = b"QUAI-ALLOCS-1\n";
     let mut i = 0;
     while i < magic.len() {
-        assert!(header[i] == magic[i], "allocations.bin magic");
+        // Compile-time layout guard (out-of-bounds index fails compilation if magic mismatches).
+        let _ = [()][(header[i] != magic[i]) as usize];
         i += 1;
     }
     let n = u32::from_be_bytes([header[14], header[15], header[16], header[17]]) as usize;
     let (rows, rest) = records.as_chunks::<RECORD>();
-    assert!(
-        rows.len() == n && rest.is_empty(),
-        "allocations.bin record count"
-    );
+    // Compile-time layout guard (fails compilation if record count or tail bytes mismatch).
+    let _ = [()][(rows.len() != n || !rest.is_empty()) as usize];
     rows
 };
 fn allocation_height(row: &[u8; RECORD]) -> u64 {

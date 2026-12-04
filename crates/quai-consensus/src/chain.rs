@@ -116,6 +116,19 @@ impl Chain {
         // A value another thread set first is the same.
         Ok(CHAIN.get_or_init(|| c).clone())
     }
+    /// The reviewed private hierarchy profile (chain 1337) with QIP-A/QIP-B
+    /// post-quantum fork gates active from genesis (`--network local`).
+    pub fn local_pq_hierarchy() -> Result<Arc<Self>, Error> {
+        static CHAIN: OnceLock<Arc<Chain>> = OnceLock::new();
+        if let Some(c) = CHAIN.get() {
+            return Ok(c.clone());
+        }
+        let p = PrivateChain::hierarchy_template()?;
+        let mut chain = Self::from_private(p);
+        chain.spec.forks = quai_primitives::spec::ForkSchedule::LOCAL_PQ;
+        let c = Arc::new(chain);
+        Ok(CHAIN.get_or_init(|| c).clone())
+    }
     /// The chain for an export environment name (slice [0, 0]).
     pub fn for_environment(environment: &str) -> Result<Arc<Self>, Error> {
         Self::for_environment_and_location(environment, [0, 0])
@@ -131,7 +144,7 @@ impl Chain {
                 "garden" => Self::garden(),
                 "orchard" => Self::orchard(),
                 "lighthouse" => Self::lighthouse(),
-                "local" => Self::private_hierarchy(),
+                "local" => Self::local_pq_hierarchy(),
                 _ => Err(Error::Unsupported("unknown chain environment")),
             };
         }
@@ -140,7 +153,7 @@ impl Chain {
             "garden" => ChainSpec::garden(),
             "orchard" => ChainSpec::orchard(),
             "lighthouse" => ChainSpec::lighthouse(),
-            "local" => Self::private_hierarchy()?.spec().clone(),
+            "local" => Self::local_pq_hierarchy()?.spec().clone(),
             _ => return Err(Error::Unsupported("unknown chain environment")),
         };
         let spec = base_spec
@@ -211,14 +224,15 @@ impl Chain {
             default_genesis: h.default_genesis,
         }
     }
-    /// Zone execution policy: chain ID, location, genesis and allocations.
+    /// Zone execution policy: chain ID, location, genesis, allocations and PQ fork gates.
     pub fn execution_profile(&self) -> Result<zone_execution::Profile, Error> {
-        zone_execution::Profile::new(
+        Ok(zone_execution::Profile::new(
             Uint::from_u64(self.spec.chain_id),
             self.spec.location,
             BTreeSet::from([self.genesis.id()]),
             self.spec.allocations == Allocations::Official,
-        )
+        )?
+        .with_pq_precompiles_fork(self.spec.forks.pq_precompiles))
     }
 }
 

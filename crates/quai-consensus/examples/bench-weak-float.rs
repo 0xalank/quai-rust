@@ -1,4 +1,5 @@
 //! Fixed Go-qualified weak-share arithmetic workload.
+#![allow(unsafe_code)]
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},

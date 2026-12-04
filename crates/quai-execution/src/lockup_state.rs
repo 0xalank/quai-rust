@@ -49,6 +49,7 @@ impl PartialEq for LockupState {
 }
 impl Eq for LockupState {}
 impl LockupState {
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn from_reader(root: Hash, reader: Arc<dyn Reader>) -> Self {
         Self {
             base: Some(Base { root, reader }),
@@ -123,6 +124,7 @@ impl LockupState {
             Ok(self.root()? == mpt::empty_root())
         }
     }
+    #[cfg_attr(not(feature = "store"), allow(dead_code))]
     pub(crate) fn changed_keys(&self, other: &Self) -> Result<BTreeSet<Key>, ReadError> {
         match (&self.base, &other.base) {
             (None, None) => {}

@@ -1,4 +1,5 @@
 //! Offline handler/allocation profiler. Instrumentation is confined to this example.
+#![allow(unsafe_code)]
 use quai_rpc::{App, Config};
 use serde::Deserialize;
 use serde_json::{json, Value};

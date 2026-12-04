@@ -19,6 +19,10 @@ use std::{
     io::{self, Read, Write},
 };
 pub const STREAM_PROTOCOL: &str = "/quai/1.0.0";
+/// Opt-in post-quantum hybrid (`X25519 + ML-KEM-768`) transport upgrade protocol.
+/// Strictly additive: default `/quai/1.0.0` peers remain 100% compatible with `go-quai`.
+pub const PQ_TRANSPORT_PROTOCOL: &str = "/quai/pq-hybrid/1.0.0";
+pub mod pq_transport;
 /// go-quai `kaddht.ProtocolPrefix("/quai")`: go-libp2p-kad-dht v0.25.2 appends
 /// `/kad/1.0.0`. Both profiles use it, so the private profile's Kademlia can
 /// also talk to a go-quai node.

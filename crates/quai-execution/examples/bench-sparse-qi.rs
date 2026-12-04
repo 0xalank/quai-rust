@@ -1,4 +1,5 @@
 //! Fixed synthetic UTXO parent: restore, eight membership writes and durable commit.
+#![allow(unsafe_code)]
 use quai_execution::{
     evm::state::World,
     qi::{OutPoint, Utxo},

@@ -102,3 +102,6 @@ pub const REFERENCE_REVISION: &str = "33db82f2891b267ba898ca38bd2dd8bf75cbb072";
 pub mod rlp;
 
 pub mod mpt;
+pub mod bip47_pq;
+pub mod pq_quorum;
+pub mod qi_pq;

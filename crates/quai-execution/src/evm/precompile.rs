@@ -1,12 +1,48 @@
-//! Native Ethereum-compatible precompiles used by Quai, with shard translation.
+//! Native Ethereum-compatible precompiles used by Quai, with shard translation,
+//! plus fork-gated QIP-20 post-quantum verification precompiles (`0x0100..=0x0103`).
 use super::{
     word::{from_bytes, low_u64},
     CapabilityError, Fault,
 };
+use fips204::{
+    ml_dsa_44, ml_dsa_65, ml_dsa_87,
+    traits::{SerDes, Verifier as Fips204Verifier},
+};
 use num_bigint::BigUint;
 use quai_primitives::transaction::{keccak, Address};
 use sha2::{Digest, Sha256};
+use slh_dsa::{Shake128s, Signature as SlhSignature, VerifyingKey as SlhVerifyingKey};
 use substrate_bn::{AffineG1, AffineG2, Fq, Fq2, Fr, Group, Gt, G1, G2};
+
+/// QIP-20 post-quantum precompile IDs (`0x0100..=0x0103`).
+pub const ID_VERIFY_MLDSA44: u16 = 0x0100;
+pub const ID_VERIFY_MLDSA65: u16 = 0x0101;
+pub const ID_VERIFY_SLHDSA128S: u16 = 0x0102;
+pub const ID_VERIFY_MLDSA87: u16 = 0x0103;
+
+/// Calibrated fixed gas costs (QIP-20).
+pub const GAS_VERIFY_MLDSA44: u64 = 12_000;
+pub const GAS_VERIFY_MLDSA65: u64 = 18_000;
+pub const GAS_VERIFY_SLHDSA128S: u64 = 85_000;
+pub const GAS_VERIFY_MLDSA87: u64 = 24_000;
+
+/// Exact ABI byte sizes (`msg32 || pk || sig`).
+pub const MLDSA44_PK_LEN: usize = ml_dsa_44::PK_LEN;
+pub const MLDSA44_SIG_LEN: usize = ml_dsa_44::SIG_LEN;
+pub const MLDSA44_INPUT_LEN: usize = 32 + MLDSA44_PK_LEN + MLDSA44_SIG_LEN;
+
+pub const MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
+pub const MLDSA65_SIG_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const MLDSA65_INPUT_LEN: usize = 32 + MLDSA65_PK_LEN + MLDSA65_SIG_LEN;
+
+pub const SLHDSA128S_PK_LEN: usize = 32;
+pub const SLHDSA128S_SIG_LEN: usize = 7_856;
+pub const SLHDSA128S_INPUT_LEN: usize = 32 + SLHDSA128S_PK_LEN + SLHDSA128S_SIG_LEN;
+
+pub const MLDSA87_PK_LEN: usize = ml_dsa_87::PK_LEN;
+pub const MLDSA87_SIG_LEN: usize = ml_dsa_87::SIG_LEN;
+pub const MLDSA87_INPUT_LEN: usize = 32 + MLDSA87_PK_LEN + MLDSA87_SIG_LEN;
+
 /// go-quai `vm.ActivePrecompiles` (core/vm/contracts.go:58-81): `0x…01` to
 /// `0x…09` with the zone prefix and with 0x00 as the first byte.
 /// `StateDB.PrepareAccessList` (core/state/statedb.go:1295) puts them in the
@@ -20,6 +56,29 @@ pub fn active(location: [u8; 2]) -> Vec<Address> {
         out.push(a);
         a[0] = location[0] << 4 | location[1];
         out.push(a);
+    }
+    out
+}
+/// Active precompiles including fork-gated QIP-20 post-quantum precompiles
+/// (`0x0100`, `0x0101`, `0x0102`, `0x0103`) when `pq_active` is true.
+pub fn active_with_pq(location: [u8; 2], pq_active: bool) -> Vec<Address> {
+    let mut out = active(location);
+    if pq_active {
+        let prefix = location[0] << 4 | location[1];
+        for id in [
+            ID_VERIFY_MLDSA44,
+            ID_VERIFY_MLDSA65,
+            ID_VERIFY_SLHDSA128S,
+            ID_VERIFY_MLDSA87,
+        ] {
+            let [hi, lo] = id.to_be_bytes();
+            let mut a = [0u8; 20];
+            a[18] = hi;
+            a[19] = lo;
+            out.push(a);
+            a[0] = prefix;
+            out.push(a);
+        }
     }
     out
 }
@@ -38,6 +97,23 @@ pub fn translate(a: Address, loc: [u8; 2]) -> Option<(u8, Address)> {
     let mut local = a;
     local[0] = loc[0] << 4 | loc[1];
     Some((a[19], local))
+}
+/// Fork-gated precompile translation supporting `0x01..=0x09` always and
+/// QIP-20 post-quantum precompiles (`0x0100..=0x0103`) when `pq_active` is true.
+pub fn translate_with_pq(a: Address, loc: [u8; 2], pq_active: bool) -> Option<(u16, Address)> {
+    if let Some((id, local)) = translate(a, loc) {
+        return Some((u16::from(id), local));
+    }
+    if pq_active
+        && a[1..18].iter().all(|b| *b == 0)
+        && a[18] == 0x01
+        && a[19] <= 0x03
+    {
+        let mut local = a;
+        local[0] = loc[0] << 4 | loc[1];
+        return Some((u16::from_be_bytes([a[18], a[19]]), local));
+    }
+    None
 }
 fn data(input: &[u8], offset: usize, len: usize) -> Vec<u8> {
     let mut b = vec![0; len];
@@ -128,6 +204,127 @@ pub fn required_gas(id: u8, input: &[u8]) -> u64 {
         },
         _ => u64::MAX,
     }
+}
+/// Required gas for any precompile ID (`0x01..=0x09` and QIP-20 `0x0100..=0x0103`).
+pub fn required_gas_id(id: u16, input: &[u8]) -> u64 {
+    match id {
+        1..=9 => required_gas(id as u8, input),
+        ID_VERIFY_MLDSA44 => GAS_VERIFY_MLDSA44,
+        ID_VERIFY_MLDSA65 => GAS_VERIFY_MLDSA65,
+        ID_VERIFY_SLHDSA128S => GAS_VERIFY_SLHDSA128S,
+        ID_VERIFY_MLDSA87 => GAS_VERIFY_MLDSA87,
+        _ => u64::MAX,
+    }
+}
+fn pq_bool_word(valid: bool) -> Vec<u8> {
+    let mut out = vec![0u8; 32];
+    if valid {
+        if let Some(last) = out.last_mut() {
+            *last = 1;
+        }
+    }
+    out
+}
+/// `0x0100 VERIFY_MLDSA44`: EIP-8051 ABI `msg32 (32 B) || pk (1,312 B) || sig (2,420 B)`.
+/// Pure FIPS 204 ML-DSA-44 verification with empty context string (`ctx = ""`).
+/// Returns 32-byte big-endian `1` on valid signature and `0` on invalid signature or bad length.
+fn verify_mldsa44(input: &[u8]) -> Vec<u8> {
+    if input.len() != MLDSA44_INPUT_LEN {
+        return pq_bool_word(false);
+    }
+    let pk_end = 32 + MLDSA44_PK_LEN;
+    let (Some(msg), Some(pk_slice), Some(sig_slice)) = (
+        input.get(..32),
+        input.get(32..pk_end),
+        input.get(pk_end..),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let (Ok(pk_arr), Ok(sig_arr)) = (
+        <[u8; MLDSA44_PK_LEN]>::try_from(pk_slice),
+        <[u8; MLDSA44_SIG_LEN]>::try_from(sig_slice),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let Ok(pk) = ml_dsa_44::PublicKey::try_from_bytes(pk_arr) else {
+        return pq_bool_word(false);
+    };
+    pq_bool_word(pk.verify(msg, &sig_arr, &[]))
+}
+/// `0x0101 VERIFY_MLDSA65`: EIP-8051 ABI `msg32 (32 B) || pk (1,952 B) || sig (3,309 B)`.
+/// Pure FIPS 204 ML-DSA-65 verification with empty context string (`ctx = ""`).
+/// Returns 32-byte big-endian `1` on valid signature and `0` on invalid signature or bad length.
+fn verify_mldsa65(input: &[u8]) -> Vec<u8> {
+    if input.len() != MLDSA65_INPUT_LEN {
+        return pq_bool_word(false);
+    }
+    let pk_end = 32 + MLDSA65_PK_LEN;
+    let (Some(msg), Some(pk_slice), Some(sig_slice)) = (
+        input.get(..32),
+        input.get(32..pk_end),
+        input.get(pk_end..),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let (Ok(pk_arr), Ok(sig_arr)) = (
+        <[u8; MLDSA65_PK_LEN]>::try_from(pk_slice),
+        <[u8; MLDSA65_SIG_LEN]>::try_from(sig_slice),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+        return pq_bool_word(false);
+    };
+    pq_bool_word(pk.verify(msg, &sig_arr, &[]))
+}
+/// `0x0102 VERIFY_SLHDSA128S`: ABI `msg32 (32 B) || pk (32 B) || sig (7,856 B)`.
+/// Pure FIPS 205 SLH-DSA-SHAKE-128s verification with empty context string (`ctx = ""`).
+/// Returns 32-byte big-endian `1` on valid signature and `0` on invalid signature or bad length.
+fn verify_slhdsa128s(input: &[u8]) -> Vec<u8> {
+    if input.len() != SLHDSA128S_INPUT_LEN {
+        return pq_bool_word(false);
+    }
+    let pk_end = 32 + SLHDSA128S_PK_LEN;
+    let (Some(msg), Some(pk_slice), Some(sig_slice)) = (
+        input.get(..32),
+        input.get(32..pk_end),
+        input.get(pk_end..),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let Ok(vk) = SlhVerifyingKey::<Shake128s>::try_from(pk_slice) else {
+        return pq_bool_word(false);
+    };
+    let Ok(sig) = SlhSignature::<Shake128s>::try_from(sig_slice) else {
+        return pq_bool_word(false);
+    };
+    pq_bool_word(vk.try_verify_with_context(msg, &[], &sig).is_ok())
+}
+/// `0x0103 VERIFY_MLDSA87`: EIP-8051 ABI `msg32 (32 B) || pk (2,592 B) || sig (4,627 B)`.
+/// Pure FIPS 204 ML-DSA-87 (CNSA 2.0 Level 5, rank 8x7) verification with empty context (`ctx = ""`).
+/// Returns 32-byte big-endian `1` on valid signature and `0` on invalid signature or bad length.
+fn verify_mldsa87(input: &[u8]) -> Vec<u8> {
+    if input.len() != MLDSA87_INPUT_LEN {
+        return pq_bool_word(false);
+    }
+    let pk_end = 32 + MLDSA87_PK_LEN;
+    let (Some(msg), Some(pk_slice), Some(sig_slice)) = (
+        input.get(..32),
+        input.get(32..pk_end),
+        input.get(pk_end..),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let (Ok(pk_arr), Ok(sig_arr)) = (
+        <[u8; MLDSA87_PK_LEN]>::try_from(pk_slice),
+        <[u8; MLDSA87_SIG_LEN]>::try_from(sig_slice),
+    ) else {
+        return pq_bool_word(false);
+    };
+    let Ok(pk) = ml_dsa_87::PublicKey::try_from_bytes(pk_arr) else {
+        return pq_bool_word(false);
+    };
+    pq_bool_word(pk.verify(msg, &sig_arr, &[]))
 }
 // `g1` reads 64 and `g2` 128 bytes: callers pass `data` padded input or
 // `chunks_exact(192)` pieces of exactly those lengths.
@@ -231,6 +428,28 @@ pub fn run(
             Ok(out)
         })(),
         9 => blake2f(input),
+        _ => Err(Fault::Precompile),
+    };
+    Ok(output.map(|v| (v, gas - cost)))
+}
+/// Execute any precompile ID (`0x01..=0x09` and QIP-20 `0x0100..=0x0103`).
+pub fn run_id(
+    id: u16,
+    input: &[u8],
+    gas: u64,
+) -> Result<Result<(Vec<u8>, u64), Fault>, CapabilityError> {
+    if id <= 9 {
+        return run(id as u8, input, gas);
+    }
+    let cost = required_gas_id(id, input);
+    if cost > gas {
+        return Ok(Err(Fault::OutOfGas));
+    }
+    let output = match id {
+        ID_VERIFY_MLDSA44 => Ok(verify_mldsa44(input)),
+        ID_VERIFY_MLDSA65 => Ok(verify_mldsa65(input)),
+        ID_VERIFY_SLHDSA128S => Ok(verify_slhdsa128s(input)),
+        ID_VERIFY_MLDSA87 => Ok(verify_mldsa87(input)),
         _ => Err(Fault::Precompile),
     };
     Ok(output.map(|v| (v, gas - cost)))

@@ -3,7 +3,7 @@
 use crate::{
     muhash::MuHash,
     qi::{OutPoint, ReadError, Utxo, UtxoView, DENOMINATIONS},
-    utxo_merkle::{UtxoInclusionProof, UtxoMerkleAccumulator},
+    utxo_merkle::{BucketProof, UtxoInclusionProof, UtxoMerkleAccumulator},
 };
 use quai_primitives::{transaction::keccak, trie, Hash};
 use std::{
@@ -122,17 +122,16 @@ impl UtxoState {
             pq_merkle: None,
         })
     }
-    /// Enable fork-gated post-quantum hash-only Keccak-256 Merkle accumulation on
-    /// this `UtxoState` (populates from existing in-memory entries if any).
+    /// Enable fork-gated post-quantum hash-only flat-bucketed `BLAKE2b-384` UTXO
+    /// Merkle accumulation on this `UtxoState` (populates from existing entries in one batch).
     pub fn enable_pq_merkle(&mut self) -> Result<(), ReadError> {
         if self.pq_merkle.is_some() {
             return Ok(());
         }
         let mut acc = UtxoMerkleAccumulator::new();
         let entries = self.materialize()?;
-        for (p, v) in entries.iter() {
-            acc.add(utxo_hash(*p, v));
-        }
+        let hashes: Vec<Hash> = entries.iter().map(|(p, v)| utxo_hash(*p, v)).collect();
+        acc.apply_batch(&[], &hashes);
         self.pq_merkle = Some(acc);
         Ok(())
     }
@@ -149,6 +148,12 @@ impl UtxoState {
             return Ok(None);
         };
         Ok(acc.prove(&utxo_hash(*p, &v)))
+    }
+    /// Generate a fixed 16-sibling bucket proof for resumable snap-sync when PQ Merkle mode is active.
+    pub fn prove_utxo_bucket(&self, bucket_id: u16) -> Option<BucketProof> {
+        self.pq_merkle
+            .as_ref()
+            .map(|acc| acc.prove_bucket(bucket_id))
     }
     pub fn is_lazy(&self) -> bool {
         matches!(self.base, Base::Stored(_))
@@ -371,13 +376,35 @@ impl UtxoState {
             return Err("UTXO state capacity".into());
         }
         self.reserve(removed.iter().copied().chain(added.iter().map(|(p, _)| *p)))?;
-        for (p, v) in removed.iter().zip(values) {
-            self.put_known(*p, None);
-            self.remove_auxiliary_hash(utxo_hash(*p, &v));
-        }
-        for (p, v) in added {
-            self.put_known(*p, Some(v.clone()));
-            self.add_auxiliary_hash(utxo_hash(*p, v));
+        if self.pq_merkle.is_some() {
+            let mut rem_hashes = Vec::with_capacity(removed.len());
+            let mut add_hashes = Vec::with_capacity(added.len());
+            for (p, v) in removed.iter().zip(values) {
+                self.put_known(*p, None);
+                let h = utxo_hash(*p, &v);
+                self.set.remove(&h);
+                self.committed_size = self.committed_size.wrapping_sub(1);
+                rem_hashes.push(h);
+            }
+            for (p, v) in added {
+                self.put_known(*p, Some(v.clone()));
+                let h = utxo_hash(*p, v);
+                self.set.add(&h);
+                self.committed_size = self.committed_size.wrapping_add(1);
+                add_hashes.push(h);
+            }
+            if let Some(acc) = self.pq_merkle.as_mut() {
+                acc.apply_batch(&rem_hashes, &add_hashes);
+            }
+        } else {
+            for (p, v) in removed.iter().zip(values) {
+                self.put_known(*p, None);
+                self.remove_auxiliary_hash(utxo_hash(*p, &v));
+            }
+            for (p, v) in added {
+                self.put_known(*p, Some(v.clone()));
+                self.add_auxiliary_hash(utxo_hash(*p, v));
+            }
         }
         self.raw_count = count;
         Ok(())

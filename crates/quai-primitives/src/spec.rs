@@ -107,8 +107,8 @@ pub struct ForkSchedule {
     /// QIP-A post-quantum EVM precompiles (0x0100 ML-DSA-44, 0x0101 ML-DSA-65,
     /// 0x0102 SLH-DSA-128s) activation height (zone; u64::MAX disables on mainnet).
     pub pq_precompiles: u64,
-    /// QIP-B post-quantum consensus upgrades (Keccak-256 UTXO Merkle accumulator
-    /// and hybrid MuSig2 + ML-DSA-65 AuxPoW quorum; prime; u64::MAX disables on mainnet).
+    /// QIP-B post-quantum consensus upgrades (BLAKE2b-384 flat-bucketed UTXO Merkle
+    /// accumulator and hybrid MuSig2 + ML-DSA-65 AuxPoW quorum; prime; u64::MAX disables on mainnet).
     pub pq_consensus: u64,
 }
 

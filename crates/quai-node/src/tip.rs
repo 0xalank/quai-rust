@@ -177,6 +177,15 @@ pub fn subscribe_slice_with_miner(
             }
             let Ok(t) = parse_topic(&topic) else { continue };
             match (t.kind, t.context()) {
+                (TopicKind::AuxTemplate, 2)
+                    if t.genesis == topic_genesis && t.location == slice =>
+                {
+                    if let Some(m) = &miner {
+                        if m.receive_aux_template(&data).is_err() {
+                            stats.ignored.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 (TopicKind::Workshares, 2) => {
                     stats.workshares.fetch_add(1, Ordering::Relaxed);
                     if let Some(pool) = &pool {
@@ -189,11 +198,9 @@ pub fn subscribe_slice_with_miner(
                         continue;
                     };
                     let Some(wo) = view.work_object else { continue };
-                    let raw = wo.encode_to_vec();
-                    if let Some(m) = &miner {
-                        let _ = m.receive_raw_workshare(&raw);
-                    }
-                    if tx.try_send(Gossip::Workshare(raw)).is_err() {
+                    // The processor verifies the parent and proof before the
+                    // miner can consider this share for a future block.
+                    if tx.try_send(Gossip::Workshare(wo.encode_to_vec())).is_err() {
                         stats.ignored.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -525,6 +532,35 @@ pub fn follow(
     gossip_stats: Arc<GossipStats>,
     catch: &CatchUp,
 ) -> Result<TipStats, String> {
+    follow_with_miner(
+        processor,
+        runtime,
+        node,
+        gossip,
+        stop,
+        log,
+        detector,
+        metrics,
+        gossip_stats,
+        catch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn follow_with_miner(
+    processor: &mut Processor,
+    runtime: &tokio::runtime::Handle,
+    node: Arc<PublicNode>,
+    gossip: Receiver<Gossip>,
+    stop: &AtomicBool,
+    log: &Log,
+    detector: &mut crate::divergence::Detector,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+    gossip_stats: Arc<GossipStats>,
+    catch: &CatchUp,
+    miner: Option<&crate::miner::Miner>,
+) -> Result<TipStats, String> {
     processor.enable_tip()?;
     let caches = Arc::new(SharedCaches::new(2).map_err(|e| e.to_string())?);
     let mut verifier = Verifier::with_shared_caches(caches);
@@ -621,7 +657,15 @@ pub fn follow(
                 Err(e) => log.warn(&format!("tip: gossip block the Rust codec refuses: {e}")),
             },
             Ok(Gossip::Workshare(raw)) => {
-                workshare(processor, &raw, detector, &mut shares_seen, &mut stats, log);
+                workshare(
+                    processor,
+                    &raw,
+                    detector,
+                    &mut shares_seen,
+                    &mut stats,
+                    log,
+                    miner,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {}
             // The gossip task ends on a stop signal before this loop sees it.
@@ -1030,6 +1074,7 @@ fn workshare(
     seen: &mut Recent,
     stats: &mut TipStats,
     log: &Log,
+    miner: Option<&crate::miner::Miner>,
 ) {
     // A share view carries the work object header (and transactions), not a
     // body header: decode the header as go-quai's gossip validator does.
@@ -1076,6 +1121,9 @@ fn workshare(
         Ok(r) if r.parent_checked => {
             stats.shares_valid += 1;
             detector.count_share(true);
+            if let Some(m) = miner {
+                m.remember_checked_workshare(&header);
+            }
         }
         Ok(_) => {
             stats.shares_parent_unknown += 1;

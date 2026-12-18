@@ -138,6 +138,7 @@ async fn node_info(State(st): State<ApiState>) -> Json<Value> {
             "outbound": counts.outgoing,
         },
         "mining": st.miner.is_mining(),
+        "work": st.miner.work_status(),
         "poolName": st.stats.pool_name(),
         "mode": admin_info.get("mode").cloned().unwrap_or(Value::Null),
         "sync": admin_info.get("sync").cloned().unwrap_or(Value::Null),

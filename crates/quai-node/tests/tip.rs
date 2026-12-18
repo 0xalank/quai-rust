@@ -148,6 +148,71 @@ fn checkpoints(data: &std::path::Path, state: bool) -> Vec<u64> {
     out
 }
 
+#[test]
+fn compact_mining_templates_follow_the_executed_branch_through_a_reorg() {
+    use quai_node::miner::{Miner, MinerConfig, POW_KAWPOW, POW_SCRYPT, POW_SHA_BCH};
+    let doc = doc();
+    let first = doc["first_branch"].as_u64().unwrap() as usize;
+    let (a, b) = (heights(&doc, first), heights(&doc, 1 - first));
+    let (ha, hb) = (go_hashes(&doc, first), go_hashes(&doc, 1 - first));
+    let chain = Chain::for_environment("local").unwrap();
+    let caches = Arc::new(SharedCaches::new(2).unwrap());
+    let data = scratch("mining-reorg");
+    let log = Log::new(Level::Warn);
+    let mut opts = settings(&data, true, false);
+    opts.prune_blocks = Some(256);
+    opts.keep_checkpoints = 1;
+    let mut p = Processor::open(
+        chain.clone(),
+        opts,
+        Some(caches.clone()),
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    p.run(&mut Genesis(Some(a[0].clone())), &log).unwrap();
+    let (view, _live) = p.live_view().unwrap();
+    let miner = Miner::new(
+        chain,
+        Arc::new(view.share()),
+        caches,
+        MinerConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    miner.set_state_builder(view.make_state_block_builder());
+    p.enable_tip().unwrap();
+    let mut payout = [0; 20];
+    payout[19] = 7;
+    for (blocks, parent) in [(&a[1..=16], ha[16]), (&b[9..=16], hb[16])] {
+        for h in blocks {
+            assert!(matches!(
+                p.offer(h.clone(), &log).unwrap(),
+                Offer::Accepted { .. }
+            ));
+        }
+        assert_eq!(view.canonical_hash(16).unwrap(), Some(parent));
+        for id in [POW_SHA_BCH, POW_SCRYPT, POW_KAWPOW] {
+            let work = miner
+                .generate_pending_header(id, Some(payout), &[], None)
+                .unwrap();
+            let header = work.auxiliary_work_header(miner.aux_schedule()).unwrap();
+            assert_eq!(header.wire().parent_hash.as_ref().unwrap().value, parent);
+            assert_eq!(
+                header.wire().header_hash.as_ref().unwrap().value,
+                work.header().hash()
+            );
+            work.verify_commitments(quai_primitives::work::Context::Zone)
+                .unwrap();
+        }
+    }
+    p.finish(&log).unwrap();
+    drop(miner);
+    drop(view);
+    drop(_live);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 fn reorg_follows_go(state: bool) {
     let doc = doc();
     let first = doc["first_branch"].as_u64().unwrap() as usize;

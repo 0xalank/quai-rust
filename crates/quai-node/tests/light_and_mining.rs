@@ -620,7 +620,7 @@ fn stateless_workshare_miner_produces_policy_valid_shares_and_never_broadcasts_u
             version,
             prev_hash,
             merkle_root,
-            ntime,
+            ntime + 2, // Rolling donor time must not invalidate the Quai commitment.
             bits,
             u64::from(nonce),
             1,
@@ -638,6 +638,13 @@ fn stateless_workshare_miner_produces_policy_valid_shares_and_never_broadcasts_u
     raw_donor.extend_from_slice(&coinbase_tx);
 
     let outcome = miner.submit_block(&raw_donor, POW_SHA_BCH).unwrap();
+    let solved = outcome.work_object.auxiliary_work_header(schedule).unwrap();
+    assert_eq!(solved.wire().time, hdr.wire().time);
+    assert_eq!(solved.seal_hash(), hdr.seal_hash());
+    let proof =
+        quai_consensus::auxiliary::Auxiliary::decode(solved.wire().aux_pow.as_deref().unwrap())
+            .unwrap();
+    proof.verify_binding(solved.seal_hash()).unwrap();
     assert!(matches!(
         outcome.classification,
         Classification::Valid | Classification::Block | Classification::Sub
@@ -720,6 +727,10 @@ async fn zero_storage_builder_relay_verifies_templates_rejects_tampering_and_sub
         ..Default::default()
     };
     let light_miner = Miner::new(chain.clone(), light_view, caches, light_mcfg);
+    assert!(matches!(
+        light_miner.generate_pending_header(POW_SHA_BCH, None, &[], None),
+        Err(e) if e.contains("waiting for a verified builder template")
+    ));
     let relay = BuilderRelay::new(
         &builder_url,
         light_miner.clone(),

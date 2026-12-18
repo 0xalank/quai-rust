@@ -93,6 +93,8 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
     if o.public {
         peers::public_allowed().map_err(|e| format!("public peers: {e}"))?;
     }
+    let mining_active =
+        o.miner.enabled || o.miner.workshares_only || o.builder_rpc.is_some() || o.stratum.enabled;
     let node = {
         let _guard = runtime.enter();
         let policy = if o.public {
@@ -107,8 +109,7 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
         };
         cfg.genesis = chain.genesis_hash();
         cfg.slice = o.slice;
-        cfg.publish =
-            o.p2p_publish || o.miner.enabled || o.miner.workshares_only || o.stratum.enabled;
+        cfg.publish = o.p2p_publish || mining_active;
         let key = libp2p::identity::Keypair::generate_ed25519();
         Arc::new(PublicNode::launch(cfg, key).map_err(|e| format!("light p2p: {e}"))?)
     };
@@ -176,8 +177,6 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
     }
 
     // Configure mining worker (WorksharesOnly or BuilderRelay) on the light node.
-    let mining_active =
-        o.miner.enabled || o.miner.workshares_only || o.builder_rpc.is_some() || o.stratum.enabled;
     let miner = if mining_active {
         let mut mcfg = o.miner.to_miner_config(Some(&o.stratum.pool_tag));
         mcfg.enabled = true;
@@ -187,16 +186,7 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
             MinerMode::WorksharesOnly
         };
         let m = Miner::new(chain.clone(), view.clone(), caches.clone(), mcfg);
-        if o.p2p_publish || mining_active {
-            let p2p = node.clone();
-            let rt = runtime.handle().clone();
-            m.set_publish_hook(Arc::new(move |topic, payload| {
-                let p2p = p2p.clone();
-                rt.spawn(async move {
-                    let _ = p2p.publish(topic, payload).await;
-                });
-            }));
-        }
+        m.attach_publisher(node.clone(), runtime.handle().clone(), *log);
         view.set_miner(m.clone());
         Some(m)
     } else {

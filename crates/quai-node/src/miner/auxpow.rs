@@ -393,7 +393,8 @@ fn parse_tx_end(raw: &[u8], start: usize) -> Result<usize, String> {
         let script_len = usize::try_from(decode_varint(raw, &mut c)?)
             .map_err(|_| "script len overflow".to_string())?;
         c = c
-            .checked_add(script_len + 4)
+            .checked_add(script_len)
+            .and_then(|end| end.checked_add(4))
             .filter(|&p| p <= raw.len())
             .ok_or_else(|| "truncated tx input script".to_string())?;
     }

@@ -871,6 +871,11 @@ Gate: Quais.js and Pelagus work against the Rust node.
        (compiled-in keys, a checked block's zone record, an initialized
        private genesis); index expressions are counted separately.
 
+4. [x] Bind public mining jobs to signed donor templates and the
+       executed parent. Preserve the Quai seal across donor timestamp
+       updates. Check received shares before selecting them and publish
+       the workshare view with its own transaction commitment.
+
 ## Phase 4: speed
 
 Gate: mainnet replay is at least as fast as Go and uses less memory.
@@ -1200,3 +1205,4 @@ Mining, block templates and Stratum come last.
 | 2026-11-23 | Light Client & Low-Storage Mining | Added `quai-node light` (bounded header-only P2P sync via `WorkObjectHeaderView` + PoW/PoEM, `quai_primitives::mpt::verify_proof`, Helios-style trustless `LightView` verifying `quai_getProof`/code/`quai_call`/receipts with partial state cache and fraud rejection), consensus-exact header derivation (`validation::derive_next_header_rules`) and stateless workshare-only mining (`--mine-workshares`), zero-storage remote builder template relay (`--builder-rpc`), stateful full-block execution (`zone_execution::build_block` + BLAKE3 `BodyHeader::hash` + lock-free `PastReader`), and `--compact-miner` preset (live state tries only + last 256 blocks). Verified by `tests/light_and_mining.rs` (5/5 passing, including consensus `zone_execution::project` proof on built blocks and lying-RPC fraud rejection) |
 | 2026-12-18 | Build | Moved allocation counters from 11 example and test files into a single development-only crate. On Rust 1.100.1 all release targets compile with the workspace lints intact. The two allocation checks and eight decoder fuzz tests pass. The normal and build dependency graph excludes the helper. |
 | 2026-12-18 | Phase 2.5 | Fixed replay time sampling and the transition to live blocks. Local Go fixtures exercise delayed replay, the future-time boundary and checkpoint recovery. Offline tests cover a 104-block gap, the depth limit and advancing through a 64-block handoff in two probes. No public sync run. |
+| 2026-12-18 | Phase 3.4 | Full and light miners consume signed donor updates. Pending work uses a snapshot-specific history cache and a separate share view. A stored KawPoW block returned its original hash through submission. The gossip validator rejected a share containing block-only lists and accepted its corrected projection. The compact fixture built jobs on both sides of a reorg. |

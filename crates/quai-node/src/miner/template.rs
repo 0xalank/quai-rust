@@ -81,6 +81,51 @@ impl BlockTemplateParams {
     }
 }
 
+/// The same workshare difficulty drives both getBlockTemplate and Stratum.
+pub(crate) fn workshare_difficulty(
+    header: &quai_primitives::Header,
+    pow_id: u8,
+) -> Result<U256, String> {
+    let hw = header.wire();
+    let difficulty = share_rules::uint(hw.difficulty.as_deref().unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    Ok(match pow_id {
+        POW_SHA_BCH | POW_SHA_BTC => Triple::from_header(header, true)
+            .map_err(|e| e.to_string())?
+            .difficulty
+            .max(U256::ONE),
+        POW_SCRYPT => Triple::from_header(header, false)
+            .map_err(|e| e.to_string())?
+            .difficulty
+            .max(U256::ONE),
+        POW_KAWPOW => {
+            let sha_c = Triple::from_header(header, true)
+                .map_err(|e| e.to_string())?
+                .count;
+            let scrypt_c = Triple::from_header(header, false)
+                .map_err(|e| e.to_string())?
+                .count;
+            let sha_t = share_rules::uint(hw.sha_share_target.as_deref().unwrap_or_default())
+                .unwrap_or(U256::ZERO);
+            let scrypt_t = share_rules::uint(hw.scrypt_share_target.as_deref().unwrap_or_default())
+                .unwrap_or(U256::ZERO);
+            let kaw_d = share_rules::uint(hw.kawpow_difficulty.as_deref().unwrap_or_default())
+                .unwrap_or(U256::ZERO);
+            share_rules::kawpow_share_difficulty(
+                difficulty.max(U256::ONE),
+                sha_c,
+                scrypt_c,
+                sha_t,
+                scrypt_t,
+                kaw_d,
+            )
+            .unwrap_or(difficulty.max(U256::ONE))
+            .max(U256::ONE)
+        }
+        _ => difficulty.max(U256::ONE),
+    })
+}
+
 /// Format a pending `WorkObject` as go-quai's `MarshalAuxPowTemplate` JSON object.
 pub fn marshal_aux_pow_template(
     wo: &WorkObject,
@@ -200,41 +245,7 @@ pub fn marshal_aux_pow_template(
 
     let difficulty = share_rules::uint(hw.difficulty.as_deref().unwrap_or_default())
         .map_err(|e| e.to_string())?;
-    let target_diff = match pow_id {
-        POW_SHA_BCH | POW_SHA_BTC => Triple::from_header(&header, true)
-            .map_err(|e| e.to_string())?
-            .difficulty
-            .max(U256::ONE),
-        POW_SCRYPT => Triple::from_header(&header, false)
-            .map_err(|e| e.to_string())?
-            .difficulty
-            .max(U256::ONE),
-        POW_KAWPOW => {
-            let sha_c = Triple::from_header(&header, true)
-                .map_err(|e| e.to_string())?
-                .count;
-            let scrypt_c = Triple::from_header(&header, false)
-                .map_err(|e| e.to_string())?
-                .count;
-            let sha_t = share_rules::uint(hw.sha_share_target.as_deref().unwrap_or_default())
-                .unwrap_or(U256::ZERO);
-            let scrypt_t = share_rules::uint(hw.scrypt_share_target.as_deref().unwrap_or_default())
-                .unwrap_or(U256::ZERO);
-            let kaw_d = share_rules::uint(hw.kawpow_difficulty.as_deref().unwrap_or_default())
-                .unwrap_or(U256::ZERO);
-            share_rules::kawpow_share_difficulty(
-                difficulty.max(U256::ONE),
-                sha_c,
-                scrypt_c,
-                sha_t,
-                scrypt_t,
-                kaw_d,
-            )
-            .unwrap_or(difficulty.max(U256::ONE))
-            .max(U256::ONE)
-        }
-        _ => difficulty.max(U256::ONE),
-    };
+    let target_diff = workshare_difficulty(&header, pow_id)?;
     let target_hex = target_to_hex(difficulty_to_target(target_diff));
 
     // Quai root: first 6 bytes of seal hash (with time zeroed for stability as in Go).

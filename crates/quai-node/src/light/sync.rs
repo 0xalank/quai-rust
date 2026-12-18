@@ -228,7 +228,7 @@ pub async fn run_header_sync(
                     Event::Connected { peer, .. } => {
                         log.info(&format!("light p2p: connected peer {peer}"));
                     }
-                    Event::Gossip { topic, data, .. } => {
+                    Event::Gossip { topic, data, verdict, .. } => {
                         if blocks_topic.as_deref() == Some(topic.as_str()) {
                             metrics.gossip_blocks.fetch_add(1, Ordering::Relaxed);
                             let raw = ProtoWorkObjectBlockView::decode(data.as_slice())
@@ -284,9 +284,11 @@ pub async fn run_header_sync(
                                     }
                                 }
                             }
-                        } else if aux_topic.as_deref() == Some(topic.as_str()) {
+                        } else if aux_topic.as_deref() == Some(topic.as_str())
+                            && verdict == quai_network::public::Verdict::Accept
+                        {
                             if let Some(m) = &miner {
-                                let _ = m.submit_aux_template(&data);
+                                let _ = m.receive_aux_template(&data);
                             }
                         }
                     }

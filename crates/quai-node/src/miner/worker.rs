@@ -18,13 +18,16 @@ use quai_consensus::{
     validation,
     verifier::PINNED_SCHEDULE,
 };
+use quai_network::public::validate::{
+    AUX_TEMPLATE_LIVENESS, AUX_TEMPLATE_STALE, MAX_TX_IN_WORKSHARE, MAX_WORKSHARE_DISTANCE,
+};
 use quai_primitives::{
     auxiliary as aux_codec, encode_hex,
     schema::{
         block::{
-            ProtoAuxPow, ProtoAuxTemplate, ProtoHeader, ProtoPowShareDiffAndCount,
-            ProtoTransactions, ProtoWorkObject, ProtoWorkObjectBlockView, ProtoWorkObjectBody,
-            ProtoWorkObjectHeader, ProtoWorkObjectHeaders, ProtoWorkObjectShareView,
+            ProtoAuxPow, ProtoAuxTemplate, ProtoPowShareDiffAndCount, ProtoTransactions,
+            ProtoWorkObject, ProtoWorkObjectBlockView, ProtoWorkObjectBody, ProtoWorkObjectHeader,
+            ProtoWorkObjectHeaders, ProtoWorkObjectShareView,
         },
         common::{ProtoAddress, ProtoHash, ProtoLocation},
     },
@@ -42,6 +45,11 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
+
+mod inclusions;
+mod publication;
+#[cfg(test)]
+mod tests;
 
 const PENDING_CACHE_CAP: usize = 1000;
 const WORKSHARE_LRU_CAP: usize = 1000;
@@ -116,6 +124,14 @@ pub struct SubmitOutcome {
     pub work_object: WorkObject,
 }
 
+/// The pool target can be easier than the network target. Only a verified
+/// pool share is eligible for local credit. Processing failures stay errors.
+pub(crate) enum DonorResult {
+    LowDifficulty,
+    PoolOnly,
+    Qualified(Box<SubmitOutcome>),
+}
+
 /// Compact dump returned by `debug_getWorkshareLRUDump`.
 #[derive(Clone, Debug)]
 pub struct WorkshareLruDump {
@@ -176,7 +192,7 @@ impl WorkshareCaches {
             mined: BoundedMap::new(WORKSHARE_LRU_CAP),
         }
     }
-    fn record(&mut self, header: &Header, mined: bool) {
+    fn record(&mut self, header: &Header, mined: bool, class: Classification) {
         let Ok(hash) = header.block_hash() else {
             return;
         };
@@ -186,10 +202,14 @@ impl WorkshareCaches {
             .as_deref()
             .and_then(|b| Auxiliary::decode(b).ok())
             .map_or(POW_PROGPOW, |a| a.id());
-        match pow_id {
-            POW_SHA_BTC | POW_SHA_BCH => self.sha.insert(hash, header.clone()),
-            POW_SCRYPT => self.scrypt.insert(hash, header.clone()),
-            _ => self.kawpow.insert(hash, header.clone()),
+        // Keep blocks in the activity log. Only actual workshares are
+        // candidates for AddWorkShare and its three inclusion queues.
+        if class == Classification::Valid {
+            match pow_id {
+                POW_SHA_BTC | POW_SHA_BCH => self.sha.insert(hash, header.clone()),
+                POW_SCRYPT => self.scrypt.insert(hash, header.clone()),
+                _ => self.kawpow.insert(hash, header.clone()),
+            }
         }
         let number = share_rules::number(hw.number.as_deref().unwrap_or_default()).unwrap_or(0);
         let summary = json!({
@@ -243,16 +263,17 @@ pub struct Miner {
     mining: AtomicBool,
     hashrate: AtomicU64,
     aux_templates: RwLock<HashMap<u8, ProtoAuxTemplate>>,
-    pending_by_seal: Mutex<BoundedMap<Hash, WorkObject>>,
-    pending_by_aux_key: Mutex<BoundedMap<Hash, WorkObject>>,
+    pending_by_seal: Mutex<BoundedMap<Hash, Arc<[u8]>>>,
+    pending_by_aux_key: Mutex<BoundedMap<Hash, Arc<[u8]>>>,
     workshares: Mutex<WorkshareCaches>,
     pending_header_tx: broadcast::Sender<Vec<u8>>,
     template_update_tx: broadcast::Sender<u8>,
     workshare_tx: broadcast::Sender<Arc<WorkObject>>,
     publish_hook: RwLock<Option<PublishHook>>,
+    publication: Arc<publication::Counters>,
     block_sink: RwLock<Option<BlockSink>>,
     state_builder: RwLock<Option<StateBlockBuilder>>,
-    builder_template: RwLock<Option<super::relay::VerifiedBuilderTemplate>>,
+    builder_template: RwLock<Option<Arc<super::relay::VerifiedBuilderTemplate>>>,
     builder_submit_hook: RwLock<Option<BuilderSubmitHook>>,
 }
 
@@ -273,11 +294,50 @@ fn trim_u64(v: u64) -> Vec<u8> {
     b[b.iter().position(|x| *x != 0).unwrap_or(8)..].to_vec()
 }
 
-fn aux_lookup_key(commitment: Hash, signature_time: u32) -> Hash {
-    let mut buf = [0u8; 36];
+fn aux_lookup_key(pow_id: u8, commitment: Hash, signature_time: u32) -> Hash {
+    // SHA and KawPoW can commit to the same Quai seal in the same second.
+    let mut buf = [0u8; 37];
     buf[..32].copy_from_slice(&commitment);
-    buf[32..].copy_from_slice(&signature_time.to_be_bytes());
+    buf[32..36].copy_from_slice(&signature_time.to_be_bytes());
+    buf[36] = pow_id;
     quai_primitives::transaction::keccak(&buf)
+}
+
+// The work header commits to the broadcast transaction set. The body header
+// separately commits to every transaction in the executed block.
+fn set_share_root(
+    header: &mut ProtoWorkObjectHeader,
+    transactions: &[quai_primitives::transaction::Transaction],
+) -> Result<(), String> {
+    let broadcast = &transactions[..transactions.len().min(MAX_TX_IN_WORKSHARE)];
+    header.tx_hash = Some(ProtoHash {
+        value: work::transactions_root(broadcast)?.to_vec(),
+    });
+    Ok(())
+}
+
+// go-quai WorkObject.ConvertToWorkObjectShareView strips block-only lists.
+// Never edit the pending block itself. A KawPoW solution may still need it.
+fn share_view(mut wo: ProtoWorkObject, class: Classification) -> Option<ProtoWorkObjectShareView> {
+    let body = wo.wo_body.as_mut()?;
+    let txs = &mut body.transactions.get_or_insert_default().transactions;
+    txs.truncate(MAX_TX_IN_WORKSHARE);
+    if class == Classification::Sub && txs.is_empty() {
+        return None;
+    }
+    // Post-fork peers send only transactions in the share body. Preserve
+    // the legacy body header for ProgPoW.
+    if wo.wo_header.as_ref().is_some_and(|h| h.aux_pow.is_some()) {
+        body.header = None;
+    }
+    body.uncles = None;
+    body.outbound_etxs = None;
+    body.manifest = None;
+    body.interlink_hashes = None;
+    wo.tx = None;
+    Some(ProtoWorkObjectShareView {
+        work_object: Some(wo),
+    })
 }
 
 impl Miner {
@@ -285,8 +345,10 @@ impl Miner {
         chain: Arc<Chain>,
         view: Arc<dyn ChainView>,
         caches: Arc<SharedCaches>,
-        config: MinerConfig,
+        mut config: MinerConfig,
     ) -> Arc<Self> {
+        // A locally constructed unsigned donor is never a usable public job.
+        config.allow_unsigned_fallback &= chain.spec().environment == "local";
         let enabled = config.enabled;
         let (pending_header_tx, _) = broadcast::channel(64);
         let (template_update_tx, _) = broadcast::channel(64);
@@ -307,6 +369,7 @@ impl Miner {
             template_update_tx,
             workshare_tx,
             publish_hook: RwLock::new(None),
+            publication: Arc::default(),
             block_sink: RwLock::new(None),
             state_builder: RwLock::new(None),
             builder_template: RwLock::new(None),
@@ -330,11 +393,18 @@ impl Miner {
     }
 
     pub fn set_builder_template(&self, tpl: super::relay::VerifiedBuilderTemplate) {
-        *self
+        let mut current = self
             .builder_template
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tpl);
-        let _ = self.template_update_tx.send(POW_KAWPOW);
+            .unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|prev| prev.raw == tpl.raw) {
+            return;
+        }
+        *current = Some(Arc::new(tpl));
+        drop(current);
+        for donor in [POW_KAWPOW, POW_SHA_BTC, POW_SHA_BCH, POW_SCRYPT] {
+            let _ = self.template_update_tx.send(donor);
+        }
     }
 
     pub fn set_builder_submit_hook(&self, hook: BuilderSubmitHook) {
@@ -348,11 +418,28 @@ impl Miner {
         self.config.read().unwrap_or_else(|e| e.into_inner()).mode
     }
 
-    /// Wake Stratum/RPC subscribers after a canonical head update.
+    /// Stratum reads the chain's head events directly. Only build an extra
+    /// pending header for RPC listeners. finish_pending sends the event once.
     pub fn notify_new_head(&self) {
-        if let Ok(wo) = self.generate_pending_header(POW_KAWPOW, None, &[], None) {
-            let _ = self.pending_header_tx.send(wo.encode());
+        if self.pending_header_tx.receiver_count() != 0 {
+            let _ = self.generate_pending_header(POW_KAWPOW, None, &[], None);
         }
+    }
+
+    pub(crate) fn current_head(&self) -> Option<(u64, Hash)> {
+        let pinned = self.view.pinned();
+        let view = pinned.as_ref().unwrap_or(&self.view);
+        let height = view.head();
+        Some((height, view.canonical_hash(height).ok()??))
+    }
+
+    pub(crate) fn template_superseded(&self, pow_id: u8, signed: u32) -> bool {
+        self.aux_templates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pow_id)
+            .and_then(|t| t.signature_time)
+            .is_some_and(|latest| latest > signed)
     }
 
     pub fn chain(&self) -> &Arc<Chain> {
@@ -524,57 +611,69 @@ impl Miner {
 
     /// Return the latest AuxTemplate stored for `pow_id`.
     pub fn best_aux_template(&self, pow_id: u8) -> Option<ProtoAuxTemplate> {
-        let key = if pow_id == POW_SHA_BTC {
-            POW_SHA_BCH
-        } else {
-            pow_id
-        };
         self.aux_templates
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(&pow_id)
             .cloned()
     }
 
     /// Store a template without quorum verification (for local devnets/tests).
     pub fn inject_aux_template_unchecked(&self, template: ProtoAuxTemplate) {
-        let pow_id = template.chain_id.unwrap_or(u32::from(POW_KAWPOW)) as u8;
-        let key = if pow_id == POW_SHA_BTC {
-            POW_SHA_BCH
-        } else {
-            pow_id
-        };
-        self.aux_templates
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, template);
-        let _ = self.template_update_tx.send(key);
+        if self.chain.spec().environment == "local" {
+            let _ = self.install_template(template);
+        }
     }
 
-    /// Verify and accept a signed `ProtoAuxTemplate` (`quai_submitAuxTemplate`).
-    pub fn submit_aux_template(&self, raw: &[u8]) -> Result<(), String> {
+    // go-quai worker.AddAuxPowTemplate keeps the newest signature per donor.
+    // Compare and replace under one lock so concurrent RPC and gossip arrivals
+    // cannot roll back the cache or trigger redundant clean jobs.
+    fn install_template(&self, template: ProtoAuxTemplate) -> Result<bool, String> {
+        let Some(pow_id @ (POW_KAWPOW | POW_SHA_BTC | POW_SHA_BCH | POW_SCRYPT)) =
+            template.chain_id.and_then(|id| u8::try_from(id).ok())
+        else {
+            return Err("unsupported AuxTemplate chain id".into());
+        };
+        let mut templates = self
+            .aux_templates
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if templates
+            .get(&pow_id)
+            .is_some_and(|old| old.signature_time >= template.signature_time)
+        {
+            return Ok(false);
+        }
+        templates.insert(pow_id, template);
+        drop(templates);
+        let _ = self.template_update_tx.send(pow_id);
+        Ok(true)
+    }
+
+    fn accept_aux_template(&self, raw: &[u8], now: u64) -> Result<bool, String> {
         let t = aux_codec::canonical_template(raw)
             .map_err(|e| format!("failed to decode AuxTemplate: {e}"))?;
         let sigs = t.sigs.as_deref().unwrap_or_default();
         if sigs.is_empty() || !self.quorum.verify(aux_codec::template_hash(&t), sigs) {
             return Err("invalid signature on AuxTemplate (embedded)".into());
         }
-        let now = unix_now();
         let signed_at = u64::from(t.signature_time.unwrap_or(0));
-        if signed_at > now.saturating_add(15) || now > signed_at.saturating_add(15) {
+        if signed_at.abs_diff(now) > AUX_TEMPLATE_LIVENESS {
             return Err("AuxTemplate timestamp is outside the relay window".into());
         }
-        let pow_id = t.chain_id.unwrap_or(0) as u8;
-        let key = if pow_id == POW_SHA_BTC {
-            POW_SHA_BCH
-        } else {
-            pow_id
-        };
-        self.aux_templates
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, t);
-        let _ = self.template_update_tx.send(key);
+        self.install_template(t)
+    }
+
+    /// GossipSub already propagates admitted messages. Do not publish them again.
+    pub(crate) fn receive_aux_template(&self, raw: &[u8]) -> Result<(), String> {
+        self.accept_aux_template(raw, unix_now()).map(|_| ())
+    }
+
+    /// Verify and accept a signed `ProtoAuxTemplate` (`quai_submitAuxTemplate`).
+    pub fn submit_aux_template(&self, raw: &[u8]) -> Result<(), String> {
+        if !self.accept_aux_template(raw, unix_now())? {
+            return Ok(());
+        }
         if let Some(hook) = self
             .publish_hook
             .read()
@@ -636,8 +735,43 @@ impl Miner {
         extra_data: &[u8],
         lock_override: Option<u8>,
     ) -> Result<WorkObject, String> {
+        self.prepare_pending(pow_id, coinbase_override, extra_data, lock_override)
+            .map(|(wo, _)| wo)
+    }
+
+    // Both the full and light views expose their sync target. Do not issue
+    // work already outside the gossip window at the reported head. This is
+    // a scheduling decision only, never an input to consensus validation.
+    fn check_work_height(&self, next: u64) -> Result<(), String> {
+        let syncing = self.view.syncing();
+        let Some(highest) = syncing
+            .get("highestBlock")
+            .and_then(Value::as_str)
+            .and_then(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok())
+        else {
+            return Ok(());
+        };
+        if highest > next.saturating_add(MAX_WORKSHARE_DISTANCE) {
+            return Err(format!(
+                "waiting for sync: work at #{next} is too far behind peer head #{highest}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Keep the exact encoded job in both the RPC index and the issuing
+    /// Stratum sessions without re-encoding a block for every worker.
+    pub(crate) fn prepare_pending(
+        &self,
+        pow_id: u8,
+        coinbase_override: Option<Address>,
+        extra_data: &[u8],
+        lock_override: Option<u8>,
+    ) -> Result<(WorkObject, Arc<[u8]>), String> {
         let view = self.view.pinned().unwrap_or_else(|| self.view.clone());
         let head_num = view.head();
+        let next_num = head_num.checked_add(1).ok_or("block number overflow")?;
+        self.check_work_height(next_num)?;
         let parent = view
             .block_by_number(head_num)
             .map_err(|e| e.to_string())?
@@ -670,7 +804,14 @@ impl Miner {
         let pw = parent.header.wire();
         let pb = parent.object.header().wire();
         let now = unix_now().max(pw.time.unwrap_or(0).saturating_add(1));
-        let next_num = head_num.saturating_add(1);
+        // Pin one signed template for the whole build. Quai time is committed
+        // by the seal and must already cover the signature before execution.
+        let template = self.mining_template(pow_id, now, next_num, &cfg)?;
+        let signed = template
+            .as_ref()
+            .and_then(|t| t.signature_time)
+            .unwrap_or(0);
+        let now = now.max(u64::from(signed));
         let fallback_prime =
             share_rules::number(pw.prime_terminus_number.as_deref().unwrap_or_default())
                 .unwrap_or(0);
@@ -711,95 +852,48 @@ impl Miner {
             .map_or(fallback_diff, |r| r.difficulty)
             .max(U256::ONE);
 
-        // BuilderRelay fast path: when an independently verified executed template
-        // from `--builder-rpc` matches our local validated head, reuse its real
-        // executed body/roots/txs and stamp fresh AuxPoW for `pow_id`.
+        // A builder relay can issue work only for the verified body matching
+        // the local head. Never fall through to an unexecuted block while
+        // waiting for the next upstream refresh.
         if cfg.mode == MinerMode::BuilderRelay {
-            let cached_tpl = self
+            let tpl = self
                 .builder_template
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(tpl) = cached_tpl {
-                if tpl.parent_hash == parent.hash {
-                    if let Ok(mut proto_wo) = ProtoWorkObject::decode(tpl.raw.as_slice()) {
-                        if let Some(mut wo_header) = proto_wo.wo_header.take() {
-                            if let Some(c) = coinbase_override {
-                                if c != [0u8; 20] {
-                                    wo_header.primary_coinbase =
-                                        Some(ProtoAddress { value: c.to_vec() });
-                                }
-                            }
-                            wo_header.time = Some(now);
-                            let schedule = self.aux_schedule();
-                            let aux_key_opt = self.attach_aux_pow(
-                                &mut wo_header,
-                                pow_id,
-                                now,
-                                next_num,
-                                &cfg,
-                                schedule,
-                            )?;
-                            proto_wo.wo_header = Some(wo_header);
-                            let encoded = proto_wo.encode_to_vec();
-                            let wo = WorkObject::decode_auxiliary(&encoded, schedule)
-                                .map_err(|e| format!("decode relayed work object: {e}"))?;
-                            let final_hdr = wo
-                                .auxiliary_work_header(schedule)
-                                .map_err(|e| format!("relayed work header: {e}"))?;
-                            self.cache_pending(final_hdr.seal_hash(), aux_key_opt, &wo, encoded);
-                            return Ok(wo);
-                        }
-                    }
-                }
+                .as_ref()
+                .filter(|t| t.parent_hash == parent.hash && t.number == next_num)
+                .cloned()
+                .ok_or("waiting for a verified builder template for the current head")?;
+            let mut proto =
+                ProtoWorkObject::decode(tpl.raw.as_slice()).map_err(|e| e.to_string())?;
+            let header = proto
+                .wo_header
+                .as_mut()
+                .ok_or("builder template has no header")?;
+            if let Some(c) = coinbase_override.filter(|c| *c != [0; 20]) {
+                header.primary_coinbase = Some(ProtoAddress { value: c.to_vec() });
             }
+            header.time = Some(now);
+            set_share_root(header, tpl.work_object.transactions())?;
+            let key = self.attach_aux_pow(
+                header,
+                pow_id,
+                now,
+                next_num,
+                template.as_ref(),
+                self.aux_schedule(),
+            )?;
+            return self.finish_pending((head_num, parent.hash), (pow_id, signed), key, proto);
         }
 
-        // Include recent pending workshares matching `parent_num` (within inclusion depth)
-        let uncles: Vec<ProtoWorkObjectHeader> = {
-            let ws = self.workshares.lock().unwrap_or_else(|e| e.into_inner());
-            let (max_total, max_sha, max_scrypt) = FORKS.workshare_counts(parent_prime);
-            let mut chosen = Vec::new();
-            let mut sha_n = 0usize;
-            let mut scrypt_n = 0usize;
-            for h in ws
-                .kawpow
-                .values_recent(max_total)
-                .into_iter()
-                .chain(ws.sha.values_recent(max_sha))
-                .chain(ws.scrypt.values_recent(max_scrypt))
-            {
-                if chosen.len() >= max_total {
-                    break;
-                }
-                let h_num = share_rules::number(h.wire().number.as_deref().unwrap_or_default())
-                    .unwrap_or(0);
-                if h_num > next_num || next_num.saturating_sub(h_num) > 4 {
-                    continue;
-                }
-                let id = h
-                    .wire()
-                    .aux_pow
-                    .as_deref()
-                    .and_then(|b| Auxiliary::decode(b).ok())
-                    .map_or(0, |a| a.id());
-                if matches!(id, POW_SHA_BTC | POW_SHA_BCH) {
-                    if sha_n >= max_sha {
-                        continue;
-                    }
-                    sha_n += 1;
-                } else if id == POW_SCRYPT {
-                    if scrypt_n >= max_scrypt {
-                        continue;
-                    }
-                    scrypt_n += 1;
-                }
-                if let Ok(pw) = ProtoWorkObjectHeader::decode(h.encode().as_slice()) {
-                    chosen.push(pw);
-                }
-            }
-            chosen
-        };
+        if self.chain.spec().environment != "local" && derived_rules.is_none() {
+            return Err(
+                "cannot derive mining targets from the current parent and its history".into(),
+            );
+        }
+        // Re-evaluate the recent branch on every build. A peer workshare
+        // can lose its parent or be included before the next job is sent.
+        let uncles = self.pending_inclusions(view.as_ref(), &parent, parent_prime);
 
         // Select pending Quai/Qi transactions from the pool (respecting gas limit)
         let gas_limit = pb
@@ -833,8 +927,7 @@ impl Miner {
                 }
             }
         }
-        let mut tx_root =
-            work::transactions_root(&tx_models).unwrap_or(crate::rpc_view::EMPTY_ROOT);
+        let mut tx_root = work::transactions_root(&tx_models)?;
         let uncle_root = work::uncles_root(&ProtoWorkObjectHeaders {
             wo_headers: uncles.clone(),
         });
@@ -996,6 +1089,10 @@ impl Miner {
             kawpow_difficulty: Some(kawpow_diff),
         };
 
+        if tx_models.len() > MAX_TX_IN_WORKSHARE {
+            set_share_root(&mut wo_header, &tx_models)?;
+        }
+
         // Full stateful execution: when a `StateBlockBuilder` is wired (stateful
         // `quai-node run --mine`), execute incoming ETXs, matured lockup unlocks,
         // and txpool transactions to stamp 100% consensus-exact state roots.
@@ -1053,9 +1150,11 @@ impl Miner {
                         next_body_header.tx_hash = Some(ProtoHash {
                             value: tx_root.to_vec(),
                         });
-                        wo_header.tx_hash = Some(ProtoHash {
-                            value: tx_root.to_vec(),
-                        });
+                        if built.transactions.len() > MAX_TX_IN_WORKSHARE {
+                            set_share_root(&mut wo_header, &built.transactions)?;
+                        } else {
+                            wo_header.tx_hash = next_body_header.tx_hash.clone();
+                        }
                         let final_body_hash =
                             work::BodyHeader::decode(&next_body_header.encode_to_vec())
                                 .map_err(|e| format!("encode executed body header: {e}"))?
@@ -1090,8 +1189,14 @@ impl Miner {
 
         // Attach AuxPoW when pow_id is KAWPOW, SHA, or Scrypt.
         let schedule = self.aux_schedule();
-        let aux_key_opt =
-            self.attach_aux_pow(&mut wo_header, pow_id, now, next_num, &cfg, schedule)?;
+        let aux_key_opt = self.attach_aux_pow(
+            &mut wo_header,
+            pow_id,
+            now,
+            next_num,
+            template.as_ref(),
+            schedule,
+        )?;
 
         let proto_wo = ProtoWorkObject {
             wo_header: Some(wo_header),
@@ -1109,15 +1214,43 @@ impl Miner {
             }),
             tx: None,
         };
-        let encoded = proto_wo.encode_to_vec();
-        let wo = WorkObject::decode_auxiliary(&encoded, schedule)
-            .map_err(|e| format!("decode built work object: {e}"))?;
-        let final_hdr = wo
-            .auxiliary_work_header(schedule)
-            .map_err(|e| format!("pending work header: {e}"))?;
+        self.finish_pending(
+            (head_num, parent.hash),
+            (pow_id, signed),
+            aux_key_opt,
+            proto_wo,
+        )
+    }
 
-        self.cache_pending(final_hdr.seal_hash(), aux_key_opt, &wo, encoded);
-        Ok(wo)
+    fn mining_template(
+        &self,
+        pow_id: u8,
+        now: u64,
+        next_num: u64,
+        cfg: &MinerConfig,
+    ) -> Result<Option<ProtoAuxTemplate>, String> {
+        if pow_id == POW_PROGPOW {
+            return Ok(None);
+        }
+        if !matches!(pow_id, POW_KAWPOW | POW_SHA_BTC | POW_SHA_BCH | POW_SCRYPT) {
+            return Err(format!("unsupported powId {pow_id}"));
+        }
+        if let Some(t) = self.best_aux_template(pow_id) {
+            let signed = u64::from(t.signature_time.unwrap_or_default());
+            if signed <= now.saturating_add(AUX_TEMPLATE_LIVENESS)
+                && now <= signed.saturating_add(AUX_TEMPLATE_STALE)
+            {
+                return Ok(Some(t));
+            }
+        }
+        if cfg.allow_unsigned_fallback {
+            return Ok(Some(default_fallback_template(
+                pow_id, now as u32, next_num,
+            )));
+        }
+        Err(format!(
+            "waiting for a fresh signed AuxTemplate for powId {pow_id}"
+        ))
     }
 
     fn attach_aux_pow(
@@ -1126,23 +1259,16 @@ impl Miner {
         pow_id: u8,
         now: u64,
         next_num: u64,
-        cfg: &MinerConfig,
+        template: Option<&ProtoAuxTemplate>,
         schedule: quai_primitives::Schedule,
     ) -> Result<Option<Hash>, String> {
-        if !matches!(pow_id, POW_KAWPOW | POW_SHA_BTC | POW_SHA_BCH | POW_SCRYPT) {
+        let Some(tpl) = template else {
             return Ok(None);
-        }
+        };
         wo_header.aux_pow = None;
         let seal_header = Header::decode_auxiliary(&wo_header.encode_to_vec(), schedule)
             .map_err(|e| format!("encode pending header: {e}"))?;
         let quai_seal = seal_header.seal_hash();
-        let tpl = match self.best_aux_template(pow_id) {
-            Some(t) => t,
-            None if cfg.allow_unsigned_fallback => {
-                default_fallback_template(pow_id, now as u32, next_num)
-            }
-            None => return Err(format!("no aux template available for powId {pow_id}")),
-        };
         let aux_pow2 = tpl.aux_pow2.clone().unwrap_or_default();
         let commitment = aux_commitment(pow_id, &aux_pow2, quai_seal)?;
         let sig_time = tpl.signature_time.unwrap_or(now as u32);
@@ -1182,31 +1308,47 @@ impl Miner {
             },
         };
         wo_header.aux_pow = Some(proto_aux);
-        Ok(Some(aux_lookup_key(commitment, sig_time)))
+        Ok(Some(aux_lookup_key(pow_id, commitment, sig_time)))
     }
 
-    fn cache_pending(
+    fn finish_pending(
         &self,
-        seal_hash: Hash,
+        head: (u64, Hash),
+        donor: (u8, u32),
         aux_key_opt: Option<Hash>,
-        wo: &WorkObject,
-        encoded: Vec<u8>,
-    ) {
+        proto: ProtoWorkObject,
+    ) -> Result<(WorkObject, Arc<[u8]>), String> {
+        let encoded = proto.encode_to_vec();
+        let schedule = self.aux_schedule();
+        let wo = WorkObject::decode_auxiliary(&encoded, schedule)
+            .map_err(|e| format!("decode built work object: {e}"))?;
+        let seal_hash = wo
+            .auxiliary_work_header(schedule)
+            .map_err(|e| format!("pending work header: {e}"))?
+            .seal_hash();
+        self.check_work_height(head.0.saturating_add(1))?;
+        if self.current_head() != Some(head) || self.template_superseded(donor.0, donor.1) {
+            return Err("mining parent or donor template changed during build".into());
+        }
+        let encoded: Arc<[u8]> = encoded.into();
         {
             let mut by_seal = self
                 .pending_by_seal
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            by_seal.insert(seal_hash, wo.clone());
+            by_seal.insert(seal_hash, encoded.clone());
         }
         if let Some(aux_key) = aux_key_opt {
             let mut by_aux = self
                 .pending_by_aux_key
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            by_aux.insert(aux_key, wo.clone());
+            by_aux.insert(aux_key, encoded.clone());
         }
-        let _ = self.pending_header_tx.send(encoded);
+        if self.pending_header_tx.receiver_count() != 0 {
+            let _ = self.pending_header_tx.send(encoded.to_vec());
+        }
+        Ok((wo, encoded))
     }
 
     /// Answer `quai_getBlockTemplate`.
@@ -1238,7 +1380,11 @@ impl Miner {
         broadcast_subshares: bool,
     ) -> Result<SubmitOutcome, String> {
         let parsed = parse_submitted_donor_block(raw, pow_id)?;
-        let aux_key = aux_lookup_key(parsed.coinbase.commitment, parsed.coinbase.signature_time);
+        let aux_key = aux_lookup_key(
+            pow_id,
+            parsed.coinbase.commitment,
+            parsed.coinbase.signature_time,
+        );
         let pending = {
             let by_aux = self
                 .pending_by_aux_key
@@ -1247,9 +1393,36 @@ impl Miner {
             by_aux.get(&aux_key).cloned()
         }
         .ok_or_else(|| "no matching pending block found for submitted donor block".to_string())?;
+        match self.solve_donor(parsed, pow_id, &pending, None, broadcast_subshares)? {
+            DonorResult::Qualified(outcome) => Ok(*outcome),
+            _ => Err("submitted block does not meet workshare or subshare target".into()),
+        }
+    }
 
+    /// Bind the proof to the exact job sent to this session, even if a
+    /// different miner has since filled the bounded RPC template cache.
+    pub(crate) fn submit_stratum(
+        &self,
+        raw: &[u8],
+        pow_id: u8,
+        pending: &[u8],
+        target: U256,
+        broadcast_subshares: bool,
+    ) -> Result<DonorResult, String> {
+        let parsed = parse_submitted_donor_block(raw, pow_id)?;
+        self.solve_donor(parsed, pow_id, pending, Some(target), broadcast_subshares)
+    }
+
+    fn solve_donor(
+        &self,
+        parsed: super::auxpow::ParsedDonorBlock,
+        pow_id: u8,
+        pending: &[u8],
+        pool_target: Option<U256>,
+        broadcast_subshares: bool,
+    ) -> Result<DonorResult, String> {
         // Reconstruct WorkObject with the solved AuxPoW donor header & coinbase tx.
-        let mut proto_wo = ProtoWorkObject::decode(pending.encode().as_slice())
+        let mut proto_wo = ProtoWorkObject::decode(pending)
             .map_err(|e| format!("decode cached work object: {e}"))?;
         let wo_header = proto_wo
             .wo_header
@@ -1259,42 +1432,66 @@ impl Miner {
             .aux_pow
             .as_ref()
             .ok_or_else(|| "cached work object missing auxpow".to_string())?;
-        let merkle_branch = existing_aux.merkle_branch.clone();
-        let computed_merkle = coinbase::merkle_root(&parsed.coinbase_tx, &merkle_branch)
-            .map_err(|e| format!("coinbase merkle root: {e}"))?;
-        if computed_merkle.as_slice() != &parsed.header[36..68] {
-            return Err("submitted donor header merkle root does not match coinbase".into());
+        if existing_aux.chain_id != Some(u32::from(pow_id)) {
+            return Err("pending donor proof type mismatch".into());
         }
+        let original = Auxiliary::decode(&existing_aux.encode_to_vec())
+            .map_err(|e| format!("pending auxiliary proof: {e}"))?;
+        let template = original.template().map_err(|e| e.to_string())?;
+        if template.height != Some(parsed.coinbase.height)
+            || parsed.height != parsed.coinbase.height
+        {
+            return Err("donor height differs from pending template".into());
+        }
+        if parsed.ntime < parsed.coinbase.signature_time {
+            return Err("donor time precedes the template signature".into());
+        }
+        // A miner may roll nTime in the donor header. The original Quai time
+        // is part of the seal already committed in the coinbase.
         let solved_aux = ProtoAuxPow {
             chain_id: Some(u32::from(pow_id)),
             header: Some(parsed.header.clone()),
             signature: existing_aux.signature.clone(),
-            merkle_branch,
-            transaction: Some(parsed.coinbase_tx.clone()),
+            merkle_branch: existing_aux.merkle_branch.clone(),
+            transaction: Some(parsed.coinbase_tx),
             signature_time: existing_aux.signature_time,
             auxpow2: existing_aux.auxpow2.clone(),
         };
-        wo_header.aux_pow = Some(solved_aux);
-        wo_header.time = Some(u64::from(parsed.ntime));
-
         let schedule = self.aux_schedule();
-        let solved_bytes = proto_wo.encode_to_vec();
-        let solved_wo = WorkObject::decode_auxiliary(&solved_bytes, schedule)
-            .map_err(|e| format!("encode solved work object: {e}"))?;
-        let solved_header = solved_wo
-            .auxiliary_work_header(schedule)
+        let aux = Auxiliary::decode(&solved_aux.encode_to_vec()).map_err(|e| e.to_string())?;
+        // The canonical template masks the version bits permitted for SHA rolling.
+        if aux_codec::template_hash(&template)
+            != aux_codec::template_hash(&aux.template().map_err(|e| e.to_string())?)
+        {
+            return Err("submitted donor differs from pending template".into());
+        }
+        wo_header.aux_pow = Some(solved_aux);
+        let solved_header = Header::decode_auxiliary(&wo_header.encode_to_vec(), schedule)
             .map_err(|e| format!("solved header: {e}"))?;
+        if self.chain.spec().environment == "local" && aux.signature().is_empty() {
+            aux.verify_binding(solved_header.seal_hash())
+                .map_err(|e| e.to_string())?;
+        } else {
+            aux.admit(
+                solved_header.seal_hash(),
+                wo_header.time.unwrap_or_default(),
+                &self.quorum,
+            )
+            .map_err(|e| format!("invalid donor commitment: {e}"))?;
+        }
 
-        // Compute real PoW hash for the donor algorithm
+        // Hash once, on the blocking worker, for both the pool and Quai targets.
         let pow_hash = self.compute_aux_pow_hash(pow_id, &parsed.header)?;
+        if pool_target.is_some_and(|target| U256::from_be_bytes(pow_hash) > target) {
+            return Ok(DonorResult::LowDifficulty);
+        }
         let classification =
             share_rules::classify(&solved_header, pow_hash, self.workshare_p2p_threshold())
                 .map_err(|e| format!("classify workshare: {e}"))?;
 
-        // For pre-kawpow or local test chains with SHA/Scrypt where `prime < FORKS.kawpow`,
-        // classify against the header's SHA/Scrypt difficulty directly so local Stratum testing
-        // works seamlessly at any block height.
+        // Only local pre-activation fixtures may use synthetic share targets.
         let classification = if classification == Classification::Invalid
+            && self.chain.spec().environment == "local"
             && matches!(pow_id, POW_SHA_BTC | POW_SHA_BCH | POW_SCRYPT)
         {
             let triple =
@@ -1312,9 +1509,11 @@ impl Miner {
         };
 
         if classification == Classification::Invalid {
-            return Err("submitted block does not meet workshare or subshare target".into());
+            return Ok(DonorResult::PoolOnly);
         }
 
+        let solved_wo = WorkObject::decode_auxiliary(&proto_wo.encode_to_vec(), schedule)
+            .map_err(|e| format!("encode solved work object: {e}"))?;
         let hash = solved_header
             .block_hash()
             .map_err(|e| format!("solved hash: {e}"))?;
@@ -1336,13 +1535,13 @@ impl Miner {
             Classification::Block => 2,
             Classification::Invalid => 0,
         };
-        Ok(SubmitOutcome {
+        Ok(DonorResult::Qualified(Box::new(SubmitOutcome {
             hash,
             number,
             status,
             classification,
             work_object: solved_wo,
-        })
+        })))
     }
 
     /// Compute the donor PoW hash directly (SHA-256d, Scrypt, or KAWPOW).
@@ -1394,6 +1593,15 @@ impl Miner {
             .map_err(|e| e.to_string())
     }
 
+    /// The full follower already ran verify_workshare including parent rules.
+    /// Never echo accepted peer messages onto the network.
+    pub(crate) fn remember_checked_workshare(&self, header: &Header) {
+        self.workshares
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(header, false, Classification::Valid);
+    }
+
     fn record_and_broadcast(
         &self,
         wo: &WorkObject,
@@ -1407,7 +1615,7 @@ impl Miner {
             self.workshares
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record(header, mined);
+                .record(header, mined, class);
             let _ = self.workshare_tx.send(Arc::new(wo.clone()));
         }
         // In stateless WorksharesOnly mode we have no executed state body, so
@@ -1459,8 +1667,8 @@ impl Miner {
                     || (class == Classification::Sub && broadcast_subshares)
                 {
                     if let Ok(proto_wo) = ProtoWorkObject::decode(wo.encode().as_slice()) {
-                        let view = ProtoWorkObjectShareView {
-                            work_object: Some(proto_wo),
+                        let Some(view) = share_view(proto_wo, class) else {
+                            return;
                         };
                         if let Ok(topic) = quai_network::topic(
                             &topic_gen,
@@ -1489,16 +1697,25 @@ impl Miner {
         if class == Classification::Invalid {
             return Err("mined header failed proof-of-work target".into());
         }
-        // Attach cached body if the caller sent only header view
-        let full_wo = {
-            let by_seal = self
-                .pending_by_seal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            by_seal.get(&header.seal_hash()).cloned().unwrap_or(wo)
-        };
+        let full_wo = self.with_pending_body(&header)?.unwrap_or(wo);
         self.record_and_broadcast(&full_wo, &header, class, true, false);
         Ok(())
+    }
+
+    fn with_pending_body(&self, header: &Header) -> Result<Option<WorkObject>, String> {
+        let cached = self
+            .pending_by_seal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&header.seal_hash())
+            .cloned();
+        let Some(bytes) = cached else { return Ok(None) };
+        let mut full = ProtoWorkObject::decode(bytes.as_ref()).map_err(|e| e.to_string())?;
+        // Reattach the cached body without replacing the miner's solution.
+        full.wo_header = Some(
+            ProtoWorkObjectHeader::decode(header.encode().as_slice()).map_err(|e| e.to_string())?,
+        );
+        WorkObject::decode_auxiliary(&full.encode_to_vec(), self.aux_schedule()).map(Some)
     }
 
     /// Answer `quai_receiveRawWorkShare`.
@@ -1516,23 +1733,52 @@ impl Miner {
         if class == Classification::Invalid {
             return Err("workshare failed proof-of-work verification".into());
         }
-        let proto_wo = ProtoWorkObject {
-            wo_header: ProtoWorkObjectHeader::decode(header.encode().as_slice()).ok(),
-            wo_body: Some(ProtoWorkObjectBody {
-                header: Some(ProtoHeader::default()),
-                transactions: Some(ProtoTransactions {
-                    transactions: vec![],
-                }),
-                uncles: None,
-                outbound_etxs: None,
-                manifest: None,
-                interlink_hashes: None,
-            }),
-            tx: None,
-        };
-        if let Ok(wo) = WorkObject::decode_auxiliary(&proto_wo.encode_to_vec(), self.aux_schedule())
+        validation::data_policy(&header, u64::MAX, false).map_err(|e| e.to_string())?;
+        if class == Classification::Block {
+            // A block has a distinct submission path with the full body.
+            return Ok(class);
+        }
+        if let Some(wo) = self.with_pending_body(&header)? {
+            self.record_and_broadcast(&wo, &header, class, false, true);
+            return Ok(class);
+        }
+        // A header-only RPC share can be sent without a block body if its
+        // transaction commitment is empty (go-quai Slice.ReceiveWorkShare).
+        // Never fabricate a body header or a mismatched transaction list.
+        if header.wire().tx_hash.as_ref().map(|h| h.value.as_slice())
+            != Some(&work::transactions_root(&[])?[..])
         {
-            self.record_and_broadcast(&wo, &header, class, false, false);
+            return Err("missing transactions for submitted workshare".into());
+        }
+        if class == Classification::Valid {
+            let hook = self
+                .publish_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                let genesis = self.chain.topic_genesis().map_err(|e| format!("{e:?}"))?;
+                let topic = quai_network::topic(
+                    &genesis,
+                    &self.location(),
+                    quai_network::TopicKind::Workshares,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                let view = ProtoWorkObjectShareView {
+                    work_object: Some(ProtoWorkObject {
+                        wo_header: Some(
+                            ProtoWorkObjectHeader::decode(header.encode().as_slice())
+                                .map_err(|e| e.to_string())?,
+                        ),
+                        wo_body: Some(ProtoWorkObjectBody {
+                            transactions: Some(Default::default()),
+                            ..Default::default()
+                        }),
+                        tx: None,
+                    }),
+                };
+                hook(topic, view.encode_to_vec());
+            }
         }
         Ok(class)
     }
@@ -1609,6 +1855,11 @@ impl Miner {
     }
 
     fn verify_work_header_pow(&self, header: &Header) -> Result<Hash, String> {
+        if self.chain.spec().environment != "local" {
+            return quai_consensus::verifier::Verifier::with_shared_caches(self.caches.clone())
+                .precompute_inclusion_work(header, &self.location())
+                .map_err(|e| format!("work header proof: {e}"));
+        }
         let hw = header.wire();
         if let Some(aux_bytes) = hw.aux_pow.as_deref() {
             let aux = Auxiliary::decode(aux_bytes).map_err(|e| e.to_string())?;

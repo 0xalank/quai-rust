@@ -285,6 +285,8 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
     if !o.public && peer_addrs.is_empty() {
         return Err("no peers: give --peer or allow public peers".into());
     }
+    let mining_enabled =
+        o.miner.enabled || o.miner.workshares_only || o.builder_rpc.is_some() || o.stratum.enabled;
     let node = {
         let _guard = runtime.enter();
         let policy = if o.public {
@@ -302,7 +304,7 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         config.genesis = chain.genesis_hash();
         config.slice = o.slice;
         config.relay_server = o.p2p_relay_service;
-        config.publish = o.p2p_publish || o.miner.enabled || o.stratum.enabled;
+        config.publish = o.p2p_publish || mining_enabled;
         let key = load_or_create_p2p_key(&o.datadir, log)?;
         Arc::new(PublicNode::launch(config, key).map_err(|e| format!("p2p: {e}"))?)
     };
@@ -516,15 +518,8 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                 }
             });
         }
-        if o.p2p_publish || o.miner.enabled || o.miner.workshares_only || o.stratum.enabled {
-            let p2p = node.clone();
-            let rt = runtime.handle().clone();
-            m.set_publish_hook(Arc::new(move |topic, payload| {
-                let p2p = p2p.clone();
-                rt.spawn(async move {
-                    let _ = p2p.publish(topic, payload).await;
-                });
-            }));
+        if o.p2p_publish || mining_enabled {
+            m.attach_publisher(node.clone(), runtime.handle().clone(), *log);
         }
         view.set_miner(m.clone());
         Some(m)
@@ -583,7 +578,6 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                 "full"
             }
             .to_string();
-            let mining_enabled = o.miner.enabled || o.miner.workshares_only || o.stratum.enabled;
             let mining_mode_str = if o.builder_rpc.is_some() {
                 "builder-relay"
             } else if o.miner.workshares_only {
@@ -837,7 +831,7 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                     Some(metrics.clone()),
                     *log,
                 );
-                let followed = crate::tip::follow(
+                let followed = crate::tip::follow_with_miner(
                     &mut processor,
                     runtime.handle(),
                     node.clone(),
@@ -852,6 +846,7 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                         margin: o.margin,
                         max_peers: o.max_peers,
                     },
+                    miner.as_deref(),
                 );
                 match followed {
                     Ok(t) => log.info(&format!(

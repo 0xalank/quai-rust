@@ -495,6 +495,9 @@ pub struct Snapshot {
     /// None: the node runs without state.
     state: Option<Arc<HeadState>>,
     head_entropy: OnceLock<Result<U256, String>>,
+    /// This reader owns only this snapshot's block handle. A replacement
+    /// head, even at the same height, gets a fresh bounded ancestry cache.
+    mining_history: OnceLock<History>,
 }
 /// The moving head of a running node.
 pub struct Live {
@@ -634,6 +637,7 @@ impl Live {
             head_hash: head.1,
             state,
             head_entropy: OnceLock::new(),
+            mining_history: OnceLock::new(),
         });
         let changed = {
             let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
@@ -935,6 +939,7 @@ impl ExportView {
                 by_address,
             })),
             head_entropy: OnceLock::new(),
+            mining_history: OnceLock::new(),
         });
         let mut view = Self::with_snapshot(chain, snap, None)?;
         view.set_state_dir(dir);
@@ -1006,6 +1011,7 @@ impl ExportView {
             head_hash: head.1,
             state,
             head_entropy: OnceLock::new(),
+            mining_history: OnceLock::new(),
         });
         let mut view = Self::with_snapshot(chain, snap, None)?;
         if with_state {
@@ -1033,6 +1039,7 @@ impl ExportView {
             head_hash: head.1,
             state,
             head_entropy: OnceLock::new(),
+            mining_history: OnceLock::new(),
         });
         let live = Arc::new(Live {
             current: RwLock::new(snap.clone()),
@@ -1151,23 +1158,14 @@ impl ExportView {
                 .chain
                 .execution_profile()
                 .map_err(|e| format!("execution profile: {e}"))?;
-            let mut history = History::default();
-            let start = snap.head.saturating_sub(256);
-            for h in start..=snap.head {
-                if let Ok(Some(hash)) = snap.blocks.hash_at(h) {
-                    if let Ok(Some(rec)) = snap.blocks.record_by_hash(&hash) {
-                        let _ = history.insert(rec);
-                    }
-                }
+            if draft.parent(2).map_err(|e| e.to_string())? != snap.head_hash {
+                return Err("mining parent changed before state execution".into());
             }
-            let prime_hash = hash_of(&draft.object().header().wire().prime_terminus_hash);
-            if history.get(&prime_hash).is_err() {
-                if let Ok(Some(rec)) = snap.blocks.record_by_hash(&prime_hash) {
-                    let _ = history.insert(rec);
-                } else {
-                    let _ = history.insert(view.chain.genesis().clone());
-                }
-            }
+            // The execution engine walks parents by hash. Keep that walk
+            // bound to the same immutable snapshot as the execution state.
+            let history = snap
+                .mining_history
+                .get_or_init(|| History::with_reader(Arc::new(Records(snap.blocks.clone()))));
             let past = SnapPast {
                 blocks: snap.blocks.clone(),
                 past_reader: view.past_reader.clone(),
@@ -1175,7 +1173,7 @@ impl ExportView {
             let caches = view.caches.clone();
             quai_consensus::zone_execution::build_block(
                 &head_state.state,
-                &history,
+                history,
                 &past,
                 draft,
                 &profile,
@@ -1963,7 +1961,11 @@ impl ChainView for ExportView {
         Some(self.pool.as_ref()?.rpc_stats())
     }
     fn canonical_hash(&self, number: u64) -> Result<Option<Hash>, ViewError> {
-        self.snap().blocks.hash_at(number)
+        let snap = self.snap();
+        if number == snap.head {
+            return Ok(Some(snap.head_hash));
+        }
+        snap.blocks.hash_at(number)
     }
     fn block_or_candidate(&self, hash: &Hash) -> Result<Option<Arc<BlockData>>, ViewError> {
         if let Some(b) = self.block_by_hash(hash)? {

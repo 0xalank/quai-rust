@@ -270,7 +270,6 @@ struct Checker {
     rollup_log: VecDeque<Hash>,
     /// The prime controller state after the prime head.
     controller: Option<prime_controller::State>,
-    now: u64,
     /// The source carries the stored zone receipts.
     receipts: bool,
     state: Option<StateReplay>,
@@ -391,7 +390,6 @@ impl Checker {
             rollups: HashMap::new(),
             rollup_log: VecDeque::new(),
             controller: None,
-            now: unix_now(),
             receipts,
             state,
             chain,
@@ -744,7 +742,12 @@ impl Checker {
             size,
         ))
     }
-    fn check(&mut self, slot: Slot, done: Option<Done>) -> Result<(u8, Option<Accepted>), Fail> {
+    fn check(
+        &mut self,
+        slot: Slot,
+        done: Option<Done>,
+        now: u64,
+    ) -> Result<(u8, Option<Accepted>), Fail> {
         let h = &slot.height;
         // 1. decode, hash and record number
         let mut records: [Option<Arc<Record>>; 3] = [None, None, None];
@@ -809,15 +812,9 @@ impl Checker {
         // bodies, proof-of-work, order, header/append rules, uncled entropy,
         // prime controllers, rollups and, with --state, execution.
         let heads = [
-            self.heads[0].ok_or_else(|| {
-                fail(Context::Prime, "genesis", "prime head", "none")
-            })?,
-            self.heads[1].ok_or_else(|| {
-                fail(Context::Region, "genesis", "region head", "none")
-            })?,
-            self.heads[2].ok_or_else(|| {
-                fail(Context::Zone, "genesis", "zone head", "none")
-            })?,
+            self.heads[0].ok_or_else(|| fail(Context::Prime, "genesis", "prime head", "none"))?,
+            self.heads[1].ok_or_else(|| fail(Context::Region, "genesis", "region head", "none"))?,
+            self.heads[2].ok_or_else(|| fail(Context::Zone, "genesis", "zone head", "none"))?,
         ];
         let controller = self.controller.as_ref().ok_or_else(|| {
             fail(
@@ -842,7 +839,7 @@ impl Checker {
                     heads,
                     known: &known,
                     controller,
-                    now: self.now,
+                    now,
                 };
                 self.verifier
                     .validate_block(&parent, records, Some(&mut parent_state))
@@ -860,7 +857,7 @@ impl Checker {
                     heads,
                     known: &known,
                     controller,
-                    now: self.now,
+                    now,
                 };
                 self.verifier
                     .validate_block::<block::NoPast>(&parent, records, None)
@@ -1865,6 +1862,15 @@ impl Processor {
     /// Check heights from `source` until it ends, a check fails or the stop
     /// flag is set.
     pub fn run(&mut self, source: &mut dyn BlockSource, log: &Log) -> Result<(), String> {
+        self.run_with_clock(source, log, unix_now)
+    }
+
+    fn run_with_clock(
+        &mut self,
+        source: &mut dyn BlockSource,
+        log: &Log,
+        mut clock: impl FnMut() -> u64,
+    ) -> Result<(), String> {
         self.checker.receipts = source.receipts();
         let lookahead = (self.settings.jobs * 16).max(64);
         let mut source_done = false;
@@ -1939,7 +1945,9 @@ impl Processor {
                 });
                 self.checker.genesis(slot).map(|_| (0, genesis))
             } else {
-                self.checker.check(slot, done)
+                // One fresh clock sample per ordered height, after waiting
+                // for peers and proof workers. All three contexts share it.
+                self.checker.check(slot, done, clock())
             };
             self.summary.timing.ordered_checks += t.elapsed();
             match result {
@@ -3823,6 +3831,9 @@ pub fn bootstrap_checkpoint(
     report.checkpoint = checkpoint::write(&dir, &cp).map_err(io_err("checkpoint write"))?;
     Ok(report)
 }
+
+#[cfg(test)]
+mod clock_tests;
 
 #[cfg(test)]
 mod rolling_fee_tests {

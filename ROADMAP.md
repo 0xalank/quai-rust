@@ -534,6 +534,11 @@ divergence from Go.
        heads, blocks and workshares, not state roots: a stateful run next to
        a synced Go node needs state near the head (step 3).
 
+5. [x] Refresh the validation clock per ordered height. Carry missing
+       ancestors across bounded gossip ticks, probe for missed blocks
+       without blocking new announcements and let tip fork choice cover
+       the original bulk-sync margin.
+
 ## Phase 3: product
 
 Gate: Quais.js and Pelagus work against the Rust node.
@@ -1194,3 +1199,4 @@ Mining, block templates and Stratum come last.
 | 2026-11-23 | Parity, Mining & Stratum | Completed full go-quai parity pass across all crates: audit security/consensus/EVM fixes (`a60f36fb1` Quai-time AuxPoW liveness, `state_repair` fork, batched `StateDatabase::copy_version`), testnets (`garden`/`orchard`/`lighthouse`/`local`) and `--slice` multi-slice hierarchy, P2P relay server (`--p2p-relay-service`) + conservative GossipSub peer/topic scoring + `--p2p-publish`, `--archive` historical state versions, `--index-address-utxos` indexes, `--prune-blocks`, `ws://` txpool sharing, 175/175 go-quai JSON-RPC & WS subscription parity + Unix IPC (`--ipc-path`) + CORS/vhost/namespace controls, built-in mining worker (SHA-256d/Scrypt/KAWPOW AuxPoW + MuSig2 2-of-3), and Stratum v1 server (BIP 310 ASICBoost, VarDiff, PROXY v1/v2) + HTTP/WS pool dashboard API. All 7 crate test suites pass (`quai-node` 89/89 including `stratum_mining`, `quai-rpc` 18/18, `quai-network --features native-transport` 43/43, `quai-execution` 82/82, `quai-store` 38/38, `quai-consensus` & `quai-primitives` 100%), `render_rpc_parity.py --check` 175/175, 0 `.unwrap()` and 0 `unsafe` in non-test code |
 | 2026-11-23 | Light Client & Low-Storage Mining | Added `quai-node light` (bounded header-only P2P sync via `WorkObjectHeaderView` + PoW/PoEM, `quai_primitives::mpt::verify_proof`, Helios-style trustless `LightView` verifying `quai_getProof`/code/`quai_call`/receipts with partial state cache and fraud rejection), consensus-exact header derivation (`validation::derive_next_header_rules`) and stateless workshare-only mining (`--mine-workshares`), zero-storage remote builder template relay (`--builder-rpc`), stateful full-block execution (`zone_execution::build_block` + BLAKE3 `BodyHeader::hash` + lock-free `PastReader`), and `--compact-miner` preset (live state tries only + last 256 blocks). Verified by `tests/light_and_mining.rs` (5/5 passing, including consensus `zone_execution::project` proof on built blocks and lying-RPC fraud rejection) |
 | 2026-12-18 | Build | Moved allocation counters from 11 example and test files into a single development-only crate. On Rust 1.100.1 all release targets compile with the workspace lints intact. The two allocation checks and eight decoder fuzz tests pass. The normal and build dependency graph excludes the helper. |
+| 2026-12-18 | Phase 2.5 | Fixed replay time sampling and the transition to live blocks. Local Go fixtures exercise delayed replay, the future-time boundary and checkpoint recovery. Offline tests cover a 104-block gap, the depth limit and advancing through a 64-block handoff in two probes. No public sync run. |

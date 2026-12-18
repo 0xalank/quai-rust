@@ -39,6 +39,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod ancestors;
+mod probe;
+
 /// Ancestors fetched for one gossip block at most.
 const MAX_ANCESTORS: usize = 256;
 /// Maximum ancestors fetched per outer loop tick before re-draining gossip
@@ -252,15 +255,17 @@ pub fn fetch_for_slice(
     ctx: usize,
     hash: Hash,
 ) -> Option<Block> {
+    runtime.block_on(fetch_async(node, slice, ctx, hash))
+}
+
+async fn fetch_async(node: &PublicNode, slice: [u8; 2], ctx: usize, hash: Hash) -> Option<Block> {
     let loc = location_for(slice, ctx);
     for attempt in 0..FETCH_ATTEMPTS {
-        let answer = runtime.block_on(async {
-            tokio::time::timeout(
-                ANCESTOR_FETCH_TIMEOUT,
-                node.request(&loc, Query::Hash(hash), Want::Block),
-            )
-            .await
-        });
+        let answer = tokio::time::timeout(
+            ANCESTOR_FETCH_TIMEOUT,
+            node.request(&loc, Query::Hash(hash), Want::Block),
+        )
+        .await;
         if let Ok(Ok(Some((_, rs::Response::WorkObjectBlockView(view))))) = answer {
             if let Some(wo) = view.work_object {
                 if let Ok(b) = decode_block(wo.encode_to_vec(), ctx) {
@@ -271,21 +276,23 @@ pub fn fetch_for_slice(
             }
         }
         if attempt + 1 < FETCH_ATTEMPTS {
-            std::thread::sleep(Duration::from_millis(200));
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
     None
 }
 /// The canonical zone hash at `number` of the peers, if one answers.
 pub fn hash_at(runtime: &tokio::runtime::Handle, node: &PublicNode, number: u64) -> Option<Hash> {
+    runtime.block_on(hash_at_async(node, number))
+}
+
+async fn hash_at_async(node: &PublicNode, number: u64) -> Option<Hash> {
     let loc = location_for(node.config.slice, 2);
-    let answer = runtime.block_on(async {
-        tokio::time::timeout(
-            ANCESTOR_FETCH_TIMEOUT,
-            node.request(&loc, Query::Number(number), Want::BlockHash),
-        )
-        .await
-    });
+    let answer = tokio::time::timeout(
+        ANCESTOR_FETCH_TIMEOUT,
+        node.request(&loc, Query::Number(number), Want::BlockHash),
+    )
+    .await;
     match answer {
         Ok(Ok(Some((_, rs::Response::BlockHash(h))))) => h.value.as_slice().try_into().ok(),
         _ => None,
@@ -453,6 +460,7 @@ impl Recent {
 }
 /// The answers of a comparison with the peers.
 enum Check {
+    Polled(Option<Box<Block>>),
     Head {
         number: u64,
         ours: Hash,
@@ -521,18 +529,18 @@ pub fn follow(
     let caches = Arc::new(SharedCaches::new(2).map_err(|e| e.to_string())?);
     let mut verifier = Verifier::with_shared_caches(caches);
     let mut stats = TipStats::default();
-    let mut last_poll = Instant::now();
+    let mut probe = probe::Probe::new(Instant::now());
+    let mut ancestors = ancestors::Ancestors::default();
     let mut last_check = Instant::now();
     let mut last_report = Instant::now();
     let mut dead = Recent::new(DEAD);
     let mut shares_seen = Recent::new(16_384);
     // Peer health and the catch-up by number.
     let mut check_round = 0usize;
-    let mut lag_head: Option<u64> = None;
     let mut silent_checks = 0u32;
     let mut last_redial: Option<Instant> = None;
     let mut last_catch_up: Option<Instant> = None;
-    let mut catch_up_due = false;
+    let mut catch_up_target = 0u64;
     let (check_tx, check_rx) = std::sync::mpsc::channel::<Check>();
     let bump = |f: fn(&crate::metrics::Metrics) -> &AtomicU64| {
         if let Some(m) = &metrics {
@@ -545,20 +553,30 @@ pub fn follow(
     ));
     while !stop.load(Ordering::Relaxed) {
         // Answers of the comparisons with the peers.
+        let mut queue: VecDeque<Block> = VecDeque::new();
         while let Ok(c) = check_rx.try_recv() {
             match c {
+                Check::Polled(block) => {
+                    probe.finished(block.is_some());
+                    let head = processor.tip().map_or(0, |t| t.head().1);
+                    if let Some(b) = block.filter(|b| b.number > head) {
+                        stats.fetched += 1;
+                        queue.push_back(*b);
+                    }
+                }
                 Check::Head {
                     number,
                     ours,
                     answers,
                 } => detector.head_verdict(number, ours, &answers),
                 Check::Lag { head, answers } => {
-                    // Peers ahead and a head that did not move since the
-                    // last check: gossip does not bring the node back.
-                    if answers.iter().any(|(_, h)| h.is_some()) && lag_head == Some(head) {
-                        catch_up_due = true;
+                    // Slow progress can still lose ground. Keep the actual
+                    // height probed so a delayed response cannot restart a
+                    // catch-up after we have already reached it.
+                    if answers.iter().any(|(_, h)| h.is_some()) {
+                        catch_up_target = catch_up_target
+                            .max(head.saturating_add(crate::divergence::STALL_BLOCKS));
                     }
-                    lag_head = Some(head);
                     silent_checks = if answers.is_empty() {
                         silent_checks + 1
                     } else {
@@ -579,16 +597,24 @@ pub fn follow(
                 Ordering::Relaxed,
             );
         }
-        let mut queue: VecDeque<Block> = VecDeque::new();
-        match gossip.recv_timeout(Duration::from_secs(1)) {
+        let wait = if ancestors.pending() || !queue.is_empty() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(1)
+        };
+        match gossip.recv_timeout(wait) {
             Ok(Gossip::Block(raw)) => match decode_block(raw, 2) {
                 Ok(b) => {
                     if let Some(m) = &metrics {
                         m.note_peer_head(b.number);
                     }
                     let head = processor.tip().map_or(0, |t| t.head().1);
-                    if b.number > head + catch.margin + CATCH_UP_GAP {
-                        catch_up_due = true;
+                    if b.number
+                        > head
+                            .saturating_add(catch.margin)
+                            .saturating_add(CATCH_UP_GAP)
+                    {
+                        catch_up_target = catch_up_target.max(b.number);
                     }
                     queue.push_back(b)
                 }
@@ -602,15 +628,25 @@ pub fn follow(
             Err(RecvTimeoutError::Disconnected) if stop.load(Ordering::Relaxed) => break,
             Err(RecvTimeoutError::Disconnected) => return Err("gossip stopped".into()),
         }
-        // Blocks that gossip missed: the peers' next height.
-        if last_poll.elapsed() >= Duration::from_secs(20) {
-            last_poll = Instant::now();
+        // Don't hold up new heads while waiting for a slow peer. A poll is
+        // only a source of candidate blocks, never a fork-choice decision.
+        if queue.is_empty() && !ancestors.pending() {
             let head = processor.tip().map_or(0, |t| t.head().1);
-            if let Some(h) = hash_at(runtime, &node, head + 1) {
-                if let Some(b) = fetch(runtime, &node, 2, h) {
-                    stats.fetched += 1;
-                    queue.push_back(b);
-                }
+            let peer = metrics
+                .as_ref()
+                .map_or(0, |m| m.peer_head())
+                .max(catch_up_target);
+            if let Some(number) = probe.start(Instant::now(), head, peer) {
+                let (node, tx) = (node.clone(), check_tx.clone());
+                runtime.spawn(async move {
+                    let block = match hash_at_async(&node, number).await {
+                        Some(h) => fetch_async(&node, node.config.slice, 2, h).await,
+                        None => None,
+                    };
+                    let _ = tx.send(Check::Polled(
+                        block.filter(|b| b.number == number).map(Box::new),
+                    ));
+                });
             }
         }
         // Compare with the peers' canonical chain, off this thread.
@@ -646,7 +682,7 @@ pub fn follow(
                     let answers = ask(
                         node.clone(),
                         peers.clone(),
-                        head + crate::divergence::STALL_BLOCKS,
+                        head.saturating_add(crate::divergence::STALL_BLOCKS),
                     )
                     .await;
                     let _ = tx.send(Check::Lag { head, answers });
@@ -668,18 +704,20 @@ pub fn follow(
             log.warn("tip: no peer answers; dialing the boot peers again");
             runtime.spawn(crate::peers::dial_targets(node.clone(), vec![], true, *log));
         }
-        if catch_up_due && last_catch_up.is_none_or(|t| t.elapsed() >= CATCH_UP_EVERY) {
-            catch_up_due = false;
+        let head = processor.tip().map_or(0, |t| t.head().1);
+        if catch_up_target.saturating_sub(head) >= crate::divergence::STALL_BLOCKS
+            && last_catch_up.is_none_or(|t| t.elapsed() >= CATCH_UP_EVERY)
+        {
+            catch_up_target = 0;
             last_catch_up = Some(Instant::now());
-            lag_head = None;
             catch_up(
                 processor, runtime, &node, catch, stop, log, detector, &mut stats, &metrics,
                 &mut dead,
             )?;
         }
-        let mut tick_fetches = 0usize;
-        while let Some(block) = queue.pop_front() {
-            let mut chain = vec![block];
+        let resumed = ancestors.begin_tick();
+        for mut chain in std::iter::once(resumed).chain(queue.into_iter().map(|block| vec![block]))
+        {
             while let Some(top) = chain.last().cloned() {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -714,11 +752,9 @@ pub fn follow(
                             chain.pop();
                             continue;
                         }
-                        if chain.len() >= MAX_ANCESTORS || tick_fetches >= MAX_ANCESTORS_PER_TICK {
-                            log.warn("tip: too many missing ancestors; waiting for the next block");
+                        if !ancestors.reserve(&mut chain, log) {
                             break;
                         }
-                        tick_fetches += 1;
                         match fetch(runtime, &node, 2, p) {
                             Some(b) => {
                                 stats.fetched += 1;
@@ -923,8 +959,8 @@ pub fn catch_up_from(
 /// Catch up by number when far behind the peers (after a sleep, a network
 /// change or a gap in gossip): the sync's peer source fetches the canonical
 /// heights from `catch_up_start`, in parallel batches with their prime and
-/// region records as at the start of a run, and hands off where the sync
-/// does (the best peer head less the margin).
+/// region records as at the start of a run. This time every height goes
+/// through tip fork choice, including those in the original sync margin.
 #[allow(clippy::too_many_arguments)]
 fn catch_up(
     processor: &mut Processor,
@@ -954,7 +990,7 @@ fn catch_up(
             heads,
             genesis: c.genesis,
             to: None,
-            margin: c.margin,
+            margin: 0,
             max_peers: c.max_peers,
             inflight: 3,
             peers: vec![],

@@ -174,7 +174,7 @@ fn compact_mining_templates_follow_the_executed_branch_through_a_reorg() {
     let miner = Miner::new(
         chain,
         Arc::new(view.share()),
-        caches,
+        view.caches().clone(),
         MinerConfig {
             enabled: true,
             ..Default::default()
@@ -192,6 +192,8 @@ fn compact_mining_templates_follow_the_executed_branch_through_a_reorg() {
             ));
         }
         assert_eq!(view.canonical_hash(16).unwrap(), Some(parent));
+        assert!(!caches.epochs().is_empty(), "replay must warm the epoch");
+        assert!(!Arc::ptr_eq(&caches, view.caches()));
         for id in [POW_SHA_BCH, POW_SCRYPT, POW_KAWPOW] {
             let work = miner
                 .generate_pending_header(id, Some(payout), &[], None)
@@ -204,6 +206,10 @@ fn compact_mining_templates_follow_the_executed_branch_through_a_reorg() {
             );
             work.verify_commitments(quai_primitives::work::Context::Zone)
                 .unwrap();
+            assert!(
+                view.caches().epochs().is_empty(),
+                "the template rebuilt a verified epoch in the RPC cache"
+            );
         }
     }
     p.finish(&log).unwrap();

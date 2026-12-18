@@ -834,6 +834,13 @@ impl ExportView {
     pub fn caches(&self) -> &Arc<SharedCaches> {
         &self.caches
     }
+    /// Attach before sharing the live view. A template can use the epoch
+    /// that just validated its parent without exposing replay's LRU to RPC.
+    pub(crate) fn use_warm_epochs(&mut self, processor: &Arc<SharedCaches>) -> Result<(), String> {
+        self.caches =
+            Arc::new(SharedCaches::with_warm_epochs(2, processor).map_err(|e| e.to_string())?);
+        Ok(())
+    }
     /// The canonical zone hash at `number` in the published snapshot.
     pub fn hash_at(&self, number: u64) -> Option<Hash> {
         self.snap().blocks.hash_at(number).ok().flatten()

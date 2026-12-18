@@ -883,7 +883,10 @@ Gate: Quais.js and Pelagus work against the Rust node.
        interval rates locally from aggregate pool counters, including older
        versions that lack the rejection breakdown.
 
-7. [ ] Measure stale and rejected shares by algorithm on a reporting pool
+7. [x] Reuse completed proof-of-work epoch data for live templates.
+       Keep cache misses and eviction order independent of validation.
+
+8. [ ] Measure stale and rejected shares by algorithm on a reporting pool
        before and after rollout. Compare equal intervals and record head
        lag, template availability, share counts and gossip failures without
        collecting miner identities or credentials.
@@ -1220,3 +1223,4 @@ Mining, block templates and Stratum come last.
 | 2026-12-18 | Phase 3.4 | Full and light miners consume signed donor updates. Pending work uses a snapshot-specific history cache and a separate share view. A stored KawPoW block returned its original hash through submission. The gossip validator rejected a share containing block-only lists and accepted its corrected projection. The compact fixture built jobs on both sides of a reorg. |
 | 2026-12-18 | Phase 3.5 | Changed job delivery, share verification and variable difficulty. Two loopback workers exercise same-height replacements, donor changes, delayed submissions, a burst of heads and per-algorithm rejection counters. Offline proof tests cover SHA-256d, Scrypt and KawPoW. Reported field rates are unverified. |
 | 2026-12-18 | Phase 3.6 | Reproduced the live node callback panic on loopback and moved the snapshot to a blocking thread. Added an aggregate interval report for current and older Stratum dashboards. Fixtures exercise counter resets, idle algorithms, filtered output and missing diagnostics. |
+| 2026-12-18 | Phase 3.7 | A local Compact Full checkpoint at height 16 reproduced a first-template timeout in debug mode. Sharing completed epochs passed the original request deadline on the same fixture. The node matched Go's head, returned height 17 for all three template RPC rules and issued three loopback Stratum jobs. The cache test checks that reads preserve processor entries and order. |

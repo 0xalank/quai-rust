@@ -11,7 +11,7 @@ use crate::{Error, VerifiedPow};
 use quai_primitives::Hash;
 use sha3::{Digest, Keccak256, Keccak512};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm {
     Progpow,
@@ -785,6 +785,7 @@ type ActiveList = Arc<Mutex<Vec<Active>>>;
 pub struct SharedCaches {
     capacity: usize,
     slots: Mutex<std::collections::VecDeque<(CacheKey, CacheSlot)>>,
+    warm_epochs: Weak<Self>,
     dag: DagMode,
     dag_threads: usize,
     active: ActiveList,
@@ -797,6 +798,20 @@ impl SharedCaches {
     pub const MAX_EPOCHS: usize = 8;
     pub fn new(capacity: usize) -> Result<Self, Error> {
         Self::with_dag(capacity, DagMode::Light, 1, None)
+    }
+    /// A separate light cache that can read completed epochs from the
+    /// processor. Reads never insert, reorder or evict processor entries,
+    /// start a dataset, or extend the processor's lifetime.
+    pub fn with_warm_epochs(capacity: usize, processor: &Arc<Self>) -> Result<Self, Error> {
+        let mut cache = Self::new(capacity)?;
+        cache.warm_epochs = Arc::downgrade(processor);
+        Ok(cache)
+    }
+
+    fn completed(&self, key: CacheKey) -> Option<Arc<LightCache>> {
+        let slots = self.slots.lock().ok()?;
+        let (_, slot) = slots.iter().find(|(k, _)| *k == key)?;
+        slot.get()?.as_ref().ok().cloned()
     }
     /// A store that follows `dag` and builds datasets on `threads` threads.
     pub fn with_dag(
@@ -811,6 +826,7 @@ impl SharedCaches {
         Ok(Self {
             capacity,
             slots: Default::default(),
+            warm_epochs: Weak::new(),
             dag,
             dag_threads: threads.max(1),
             active: Default::default(),
@@ -825,6 +841,13 @@ impl SharedCaches {
     pub fn get(&self, algorithm: Algorithm, height: u64) -> Result<Arc<LightCache>, Error> {
         algorithm.sizes(height)?;
         let key = (algorithm, height / algorithm.epoch_length());
+        if let Some(cache) = self
+            .warm_epochs
+            .upgrade()
+            .and_then(|processor| processor.completed(key))
+        {
+            return Ok(cache);
+        }
         let (slot, created) = {
             let mut slots = self
                 .slots
@@ -1333,6 +1356,38 @@ mod tests {
         assert!(s.datasets().is_empty());
         assert!(SharedCaches::with_dag(0, DagMode::Full, 1, None).is_err());
     }
+    #[test]
+    fn readers_borrow_only_ready_epochs_without_disturbing_validation() {
+        let processor = Arc::new(SharedCaches::new(2).unwrap());
+        let reader = SharedCaches::with_warm_epochs(1, &processor).unwrap();
+        let ready = Arc::new(small(Algorithm::Progpow, 509, 4096 * 256));
+        let pending = CacheSlot::default();
+        {
+            let mut slots = processor.slots.lock().unwrap();
+            let completed = Arc::new(std::sync::OnceLock::from(Ok(ready.clone())));
+            slots.push_back(((Algorithm::Progpow, 0), completed));
+            slots.push_back(((Algorithm::Kawpow, 0), pending.clone()));
+        }
+        let order = processor.epochs();
+        let borrowed = reader.get(Algorithm::Progpow, 5).unwrap();
+        assert!(Arc::ptr_eq(&borrowed, &ready));
+        assert!(reader.epochs().is_empty());
+        assert_eq!(processor.epochs(), order);
+
+        // A different algorithm in the same epoch must use its own cache.
+        // An RPC must never initialize or evict a slot under construction.
+        let local = reader.get(Algorithm::Kawpow, 5).unwrap();
+        assert!(pending.get().is_none());
+        assert_eq!(processor.epochs(), order);
+        assert_eq!(reader.epochs(), vec![(Algorithm::Kawpow, 0)]);
+        drop(processor);
+        assert!(reader.warm_epochs.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &reader.get(Algorithm::Kawpow, 6).unwrap(),
+            &local
+        ));
+    }
+
     #[test]
     fn auto_mode_stays_light_without_free_memory_and_follows_the_newest_epoch() {
         let said: Arc<Mutex<Vec<String>>> = Default::default();

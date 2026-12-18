@@ -1816,6 +1816,7 @@ impl Processor {
         };
         let (mut view, live) =
             crate::rpc_view::ExportView::live(self.checker.chain.clone(), reader, head, state)?;
+        view.use_warm_epochs(&self.checker.caches)?;
         if let (true, Some(dir)) = (self.settings.state, &self.dir) {
             view.set_state_dir(dir.clone());
         }

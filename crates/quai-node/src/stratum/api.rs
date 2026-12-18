@@ -121,7 +121,15 @@ async fn miner_workers(State(st): State<ApiState>, Path(address): Path<String>) 
     Json(serde_json::to_value(st.stats.miner_stats(&address).workers).unwrap_or(Value::Null))
 }
 
-async fn node_info(State(st): State<ApiState>) -> Json<Value> {
+async fn node_info(State(st): State<ApiState>) -> Result<Json<Value>, StatusCode> {
+    // The full node waits synchronously for libp2p and inspects disk usage.
+    // Run that callback off the async worker, as the RPC dispatcher does.
+    tokio::task::spawn_blocking(move || node_snapshot(st))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn node_snapshot(st: ApiState) -> Json<Value> {
     let view = st.miner.view();
     let counts = view.peer_counts();
     let admin_info = view.admin_node_info().unwrap_or(Value::Null);

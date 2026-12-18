@@ -119,6 +119,19 @@ impl ChainView for MockView {
     fn head_events(&self) -> Option<tokio::sync::broadcast::Receiver<Hash>> {
         Some(self.heads.subscribe())
     }
+    fn admin_node_info(&self) -> Result<Value, ViewError> {
+        // The live full node synchronously waits for the libp2p task here.
+        // Calling this from the dashboard's async handler would panic.
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::task::yield_now().await;
+            Ok(json!({
+                "name": format!("quai-rust/{}", env!("CARGO_PKG_VERSION")),
+                "mode": "compact",
+                "sync": {"localHead": self.head(), "peerHead": self.head() + 2},
+                "mining": {"coinbase": "excluded from dashboard"}
+            }))
+        })
+    }
     fn block_by_number(&self, number: u64) -> Result<Option<Arc<BlockData>>, ViewError> {
         let head = self.tip.read().unwrap_or_else(|e| e.into_inner());
         if number == head.number {
@@ -875,6 +888,12 @@ async fn end_to_end_stratum_miner_dashboard_and_rpc_security() {
         assert_eq!(code, 200);
         let ni: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(ni["mining"], true);
+        assert_eq!(ni["mode"], "compact");
+        assert_eq!(
+            ni["sync"]["peerHead"],
+            ni["blockHeight"].as_u64().unwrap() + 2
+        );
+        assert!(!body.contains("excluded from dashboard"));
         assert_eq!(ni["work"]["withinHeadWindow"], true);
         assert_eq!(ni["work"]["sha256"]["templateAvailable"], true);
         assert_eq!(

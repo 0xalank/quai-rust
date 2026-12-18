@@ -879,7 +879,11 @@ Gate: Quais.js and Pelagus work against the Rust node.
 5. [x] Refresh Stratum jobs on canonical head and signed donor changes.
        Keep the issued target and immutable work available for in-flight
        submissions. Report rejection reasons by algorithm.
-6. [ ] Measure stale and rejected shares by algorithm on a reporting pool
+6. [x] Keep live node diagnostics off the async dashboard worker. Measure
+       interval rates locally from aggregate pool counters, including older
+       versions that lack the rejection breakdown.
+
+7. [ ] Measure stale and rejected shares by algorithm on a reporting pool
        before and after rollout. Compare equal intervals and record head
        lag, template availability, share counts and gossip failures without
        collecting miner identities or credentials.
@@ -1215,3 +1219,4 @@ Mining, block templates and Stratum come last.
 | 2026-12-18 | Phase 2.5 | Fixed replay time sampling and the transition to live blocks. Local Go fixtures exercise delayed replay, the future-time boundary and checkpoint recovery. Offline tests cover a 104-block gap, the depth limit and advancing through a 64-block handoff in two probes. No public sync run. |
 | 2026-12-18 | Phase 3.4 | Full and light miners consume signed donor updates. Pending work uses a snapshot-specific history cache and a separate share view. A stored KawPoW block returned its original hash through submission. The gossip validator rejected a share containing block-only lists and accepted its corrected projection. The compact fixture built jobs on both sides of a reorg. |
 | 2026-12-18 | Phase 3.5 | Changed job delivery, share verification and variable difficulty. Two loopback workers exercise same-height replacements, donor changes, delayed submissions, a burst of heads and per-algorithm rejection counters. Offline proof tests cover SHA-256d, Scrypt and KawPoW. Reported field rates are unverified. |
+| 2026-12-18 | Phase 3.6 | Reproduced the live node callback panic on loopback and moved the snapshot to a blocking thread. Added an aggregate interval report for current and older Stratum dashboards. Fixtures exercise counter resets, idle algorithms, filtered output and missing diagnostics. |

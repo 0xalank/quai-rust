@@ -129,7 +129,15 @@ Set any `--stratum-*-addr off` to disable an individual listener.
 
 ### Diagnose stale or rejected shares
 
-Compare two samples over the same mining interval. These queries select aggregate counters without addresses, worker names or credentials. Only the built-in Stratum server counts its own submissions. An external pool can reject a share before it reaches this node.
+On the machine running the built-in pool, sample the local dashboard during normal mining. Use the same interval and rig settings before and after an upgrade. An external pool can reject submissions before they reach this node.
+
+```sh
+python3 scripts/check_stratum_shares.py --seconds 300
+```
+
+The command reads aggregate counters on loopback (default port 3336, configurable with `--port`). It starts no miner and prints no addresses, pool names, worker names or credentials. It works with older versions that report only totals. For each algorithm, `stalePct` and `invalidPct` are separate percentages of all submissions in the interval. A null rate means zero submissions. A null breakdown or node status means those details were unavailable. Repeat the sample if the pool restarts.
+
+For a single snapshot on an updated node, use these queries.
 
 ```sh
 curl -fsS http://127.0.0.1:3336/api/node/info | jq '{blockHeight, peerCount, work}'
@@ -257,6 +265,7 @@ cargo test --locked -p quai-node --test light_and_mining --test stratum_mining
 
 # Offline head handoff, compact reorgs, Stratum jobs and recorded mainnet proofs
 cargo test --release --locked -p quai-node --lib --test tip --test stratum_mining
+python3 scripts/test_stratum_shares.py
 
 # Verify 175/175 go-quai RPC parity table consistency
 python3 scripts/render_rpc_parity.py --check

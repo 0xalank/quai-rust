@@ -1,0 +1,52 @@
+\partpage{bench}{Benchmark design and signing costs}
+\topic{Environment}Apple M1 Pro, 10 CPU cores, 16 GiB RAM, Darwin 25.3.0 arm64, Rust 1.95.0, LLVM 22.1.2 and Python 3.15.2. Rust release builds enable overflow checks. The SHA-256 crate is \file{sha2} 0.10.9 with the \file{compress} and \file{asm} features. The CPU reports SHA-256 instructions. The active hash backend was not traced. Short inputs reuse a state after the fixed 64-byte prefix. The independent Python verifier hashes complete strings.
+
+\topic{Sampling}Two serial executions on the same shared host used the same public test seeds, suite order and messages. The one-minute load averages were 4.66 to 5.01 for A and 4.32 to 3.86 for B. Each took about 210 seconds by the host logs. Each measured one key setup and 31 signing calls per suite, except 11 for C19q. There was no frequency lock, core pinning or cache flush. These samples quantify repeatability on one machine. They provide no between-key or between-device confidence interval.
+
+\topic{Inputs}Let $J(l,i)$ be SHA-256 of ASCII \file{quai-bgs-lab/v1/}, label $l$ and a four-byte index $i$. Fixture seeds use $i=0$ and the labels \file{pk}, \file{sk}, \file{prf} followed by the suite byte, truncated to 16 output bytes. Input $x_j=J(\texttt{transaction},j)$ starts at zero. Anyone can reproduce the signing secrets. Never use a fixture as a wallet.
+
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Suite & Cache MiB & Setup s, A / B & Sign median ms, A / B & Sign p95 ms, A / B\\
+\midrule
+T18 & 8 & 5.55 / 5.59 & 47.50 / 47.12 & 52.47 / 52.28\\
+C18 & 8 & 27.20 / 26.58 & 201.75 / 197.68 & 256.71 / 253.29\\
+C18v & 8 & 20.94 / 20.83 & 351.09 / 353.84 & 602.74 / 606.20\\
+C19 & 16 & 52.90 / 52.73 & 48.59 / 48.21 & 55.66 / 54.54\\
+C19q & 16 & 52.47 / 52.95 & 2,500.81 / 2,527.98 & ---\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\note{Nearest-rank p95 would select the maximum among 11 calls, so that cell is omitted. Setup excludes shared table construction. The cache holds $16\cdot 2^{h+1}$ bytes of public nodes including one unused array entry. The suffix tables take 238,560 or 213,312 bytes of entries, excluding allocator overhead.}
+
+\heading{Where signing time goes}
+Each call searches the counter, regenerates the bottom graph, derives outer openings and copies the path from the cache. C19 regenerates 1,273,311 bottom hashes. C19q regenerates 64,281,343 and has a smaller acceptance probability. The observed median numbers of trials for C18, C18v, C19 and C19q were 852,083, 2,525,211, 133,831 and 6,906,985. Identical messages give identical counters in both executions. The C19 and C19q rows differ in graph size and counter distribution as well as modeled lifetime.
+
+For each local tree, the regeneration count is $J=t(c_L+3)-1+\sum_{d<L}2^{d+1}c_d$. This includes a source, $c_L$ steps and a final hash per guard, $t-1$ joins and every edge step. Across all buckets the count is $2^b[(O+(r-1)t)J+O]-1$, including the owner and bucket Merkle nodes.
+
+\partpage{times}{Verification cost and payload size}
+The benchmark verifies each generated signature before timing and checks modified inputs. It then cycles through the valid signatures for 1,000 timed verifications per suite. A signature is used 32--33 or 90--91 times. The measured interval starts with a 32-byte digest, public key, signature and shared parameter tables. The verifier uses no per-key tree cache. It excludes transaction decoding, digest construction, registry lookups, state reads and execution.
+\begin{center}
+\includegraphics[width=0.99\linewidth]{latency.pdf}
+\end{center}
+\note{\textbf{Figure 2.} Verification times in microseconds. Points show medians, squares p95 and end ticks p99. The vertical line marks the 50\,$\mu$s target. The table includes maxima outside the plotted range.}
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+A / B & Median $\mu$s & p95 $\mu$s & p99 $\mu$s & Max $\mu$s & $\ge50$ $\mu$s\\
+\midrule
+T18 & 28.42 / 28.90 & 31.42 / 31.54 & 39.00 / 40.13 & 67.67 / 57.46 & 3 / 2\\
+C18 & 42.08 / 40.71 & 45.00 / 45.42 & 55.67 / 59.42 & 81.08 / 90.75 & 19 / 26\\
+C18v & 35.33 / 36.17 & 38.79 / 38.42 & 47.63 / 44.83 & 83.42 / 77.13 & 8 / 6\\
+C19 & 40.67 / 40.63 & 43.38 / 43.54 & 47.63 / 46.83 & 130.58 / 67.17 & 10 / 3\\
+C19q & 41.21 / 40.42 & 44.13 / 46.29 & 60.00 / 63.21 & 87.17 / 95.79 & 21 / 38\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\note{Times use integer nanoseconds before rounding. The median averages the two central samples. Nearest-rank p95 and p99 select sorted observations 950 and 990. Last column gives counts out of 1,000 per run.}
+
+\heading{Payload accounting}
+T18 uses 73 bottom words, 35 outer words and 18 path words, totaling 2,036 bytes including the 20-byte header. C18 uses $51+21+18$ words and C18v uses $50+22+18$. Both total 1,460 bytes. C19 and C19q use $52+21+19$ words, totaling 1,492 bytes. A height-18 Compact signature with the key leaves seven bytes for any additional fields under a strict 1,500-byte limit.
+
+C18v has the lowest Compact p95 in both runs. C19 has the shortest Compact signing median. Every suite exceeded 50\,$\mu$s on some valid checks. The samples cannot bound invalid-witness cost, block validation time or a consensus fee.

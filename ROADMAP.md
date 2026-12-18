@@ -974,6 +974,18 @@ Gate: mainnet replay is at least as fast as Go and uses less memory.
        overlays (they grow until the commit every 1,000 heights), the other
        wrapping_div call sites (share_rules, about 3%).
 
+- [x] Benchmark BGS-CC for repeated QUAI signing and distinct Qi spending
+      keys in the isolated [signature lab](research/bgs-cc/). Compare
+      cached and regenerated paths and check a separate salted Qi output
+      policy. No changes to activation, consensus or wallet behavior.
+- [x] Test [compact hash signatures](research/bgs-cc/COMPACT.md) below
+      1,500 bytes for existing-ledger upgrade research. Check the QUAI
+      and Qi digest formats and recovery from fixture seeds.
+- [x] Prepare the [Quai Research preprint](papers/compact/output/pdf/quai-compact.pdf)
+      on QBG1 Compact and Tree18 with a proposed quantum random oracle
+      proof, deterministic Lean lemmas, signing-limit calculations and
+      [offline reproduction files](papers/compact/output/quai-compact-v1.zip).
+
 Mining, block templates and Stratum come last.
 
 ## Rules
@@ -1191,3 +1203,6 @@ Mining, block templates and Stratum come last.
 | 2026-11-22 | Phase 2.2, 3.3 | Branch `phase3-finish`: (1) a Kademlia contact with only circuit addresses is dialed through its relay while slots are free (`8d02dea`; test: a NATed node known to a DHT server only by its circuit is reached through the relay with one circuit dial, and the test fails at its time-out without the new dial); (2) the block store keeps prime and region views, and the node answers prime, region and header requests (`8665da5`; Go oracle 86/86 views byte for byte, 36 of mainnet zone 7.9M; a second Rust node fetches every context over the network); (3) no `.unwrap()` in non-test code of any crate (`fc5bb69`, `ca14ba2`: 259 removed) |
 | 2026-11-23 | Parity, Mining & Stratum | Completed full go-quai parity pass across all crates: audit security/consensus/EVM fixes (`a60f36fb1` Quai-time AuxPoW liveness, `state_repair` fork, batched `StateDatabase::copy_version`), testnets (`garden`/`orchard`/`lighthouse`/`local`) and `--slice` multi-slice hierarchy, P2P relay server (`--p2p-relay-service`) + conservative GossipSub peer/topic scoring + `--p2p-publish`, `--archive` historical state versions, `--index-address-utxos` indexes, `--prune-blocks`, `ws://` txpool sharing, 175/175 go-quai JSON-RPC & WS subscription parity + Unix IPC (`--ipc-path`) + CORS/vhost/namespace controls, built-in mining worker (SHA-256d/Scrypt/KAWPOW AuxPoW + MuSig2 2-of-3), and Stratum v1 server (BIP 310 ASICBoost, VarDiff, PROXY v1/v2) + HTTP/WS pool dashboard API. All 7 crate test suites pass (`quai-node` 89/89 including `stratum_mining`, `quai-rpc` 18/18, `quai-network --features native-transport` 43/43, `quai-execution` 82/82, `quai-store` 38/38, `quai-consensus` & `quai-primitives` 100%), `render_rpc_parity.py --check` 175/175, 0 `.unwrap()` and 0 `unsafe` in non-test code |
 | 2026-11-23 | Light Client & Low-Storage Mining | Added `quai-node light` (bounded header-only P2P sync via `WorkObjectHeaderView` + PoW/PoEM, `quai_primitives::mpt::verify_proof`, Helios-style trustless `LightView` verifying `quai_getProof`/code/`quai_call`/receipts with partial state cache and fraud rejection), consensus-exact header derivation (`validation::derive_next_header_rules`) and stateless workshare-only mining (`--mine-workshares`), zero-storage remote builder template relay (`--builder-rpc`), stateful full-block execution (`zone_execution::build_block` + BLAKE3 `BodyHeader::hash` + lock-free `PastReader`), and `--compact-miner` preset (live state tries only + last 256 blocks). Verified by `tests/light_and_mining.rs` (5/5 passing, including consensus `zone_execution::project` proof on built blocks and lying-RPC fraud rejection) |
+| 2026-12-17 | Phase 4, offline signatures | Reproduced three BGS-CC size and cost rows, measured eleven additional profiles and ML-DSA controls, and tested Qi authorization for 50 inputs. The independent verifier accepted 632 vectors and rejected 10,685 mutations. Local evidence in `results/bgs-cc-20261217-full/`. Security review and two-client integration remain open. |
+| 2026-12-17 | Phase 4, compact signatures | Four offline profiles measured 1,460 or 1,492 signature bytes and p95 verification below 50 µs on M1 Pro. Some checks exceeded 50 µs. Confirmed two cache rebuilds and reproduced five published coverage estimates. Evidence in `results/bgs-compact-20261217/` and `results/tree18-check-20261217/`. No consensus changes. |
+| 2026-12-17 | Phase 4, signature research preprint | Drafted the secret-seeded multi-user EUF-CMA argument for five suites with quantum hash queries and classical signing. Checked the deterministic Lean lemmas, 20 lifetime intervals and 104 identical Compact vectors across two timing runs and an offline rebuild. 131 of 8,000 Compact checks took at least 50 µs. See `papers/compact/` and `results/bgs-compact-paper-repeat-20261217/`. Independent proof review, hardened signing and consensus integration remain open. |

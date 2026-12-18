@@ -1,0 +1,132 @@
+\partpage{design}{Parameters and message encoding}
+The construction combines the one-coordinate BGS-CC graph of Ren and Yu \cite{ren} with one outer authentication tree. Compact uses the bounded constant-sum encoding studied by Zhang, Cui and Yu \cite{zhang}. Tree18 is a control using base-16 digits and a checksum. The following five suites fix every parameter. The symbol T18 denotes Tree18. C18, C18v, C19 and C19q denote the Compact profiles in cover-table order. IDs are local decimal values. The public policy selects the suite before parsing.
+
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrll@{}}
+\toprule
+Suite & ID & $\log_2 S$ & $h$ & $b$ & $u$ & $r$ & $E$ & $\boldsymbol c$ & $\delta$\\
+\midrule
+T18  & 4  & 24 & 18 & 3 & 4 & 11 & 9  & 2 3 4 4 4 4 & 41,216\\
+C18  & 20 & 20 & 18 & 2 & 1 & 6  & 13 & 4 4 4 4 5 4 4 4 & 4,240\\
+C18v & 21 & 20 & 18 & 1 & 4 & 5  & 11 & 3 4 4 4 4 5 4 4 4 & 1,312\\
+C19  & 22 & 20 & 19 & 0 & 4 & 6  & 13 & 3 4 4 4 5 4 4 4 & 26,624\\
+C19q & 23 & 24 & 19 & 4 & 3 & 5  & 11 & 3 4 4 4 4 5 4 4 4 & 290\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\note{The source tables \cite{params} give bottom parameters on lines 16,666, 28,203, 28,189, 31,133 and 18,775 respectively, counting the header. $S$ is the modeled number of distinct signing inputs per key.}
+
+\topic{Domains}Let $n=128$, $\mu=256$. Every invocation hashes a 64-byte prefix $D$ followed by its input. The prefix is ASCII \texttt{QBG1}, the suite byte, the 16-byte public seed and 43 zero bytes. Write $H_s(m)$ for $\Hh(D\cat s\cat m)$, with a one-byte role $s$. The oracle returns $\mu$ bits. Write $[\,\cdot\,]_n$ for the first $n$ bits. The executable uses SHA-256. All integers and bit extractions are big-endian.
+
+\topic{Route space}Set $L=|\boldsymbol c|-1$, $t=2^L$, $O=2^u$ and
+\[
+ \Doc=\{\e\in\mathbb N^{L+1}: e_j\le c_j,\ \textstyle\sum_j e_j=E\},\quad
+ N=|\Doc|,\quad Z=2^bO(tN)^r,\quad w=\lceil\log_2 Z\rceil .
+\]
+Given a 32-byte digest $x$, a secret nonce key $k_R$ and the public root $A$, compute
+\[
+ R=[H_{\mathtt{22}}(k_R\cat x)]_n,\qquad M=H_{\mathtt{20}}(R\cat A\cat x).
+\]
+These three message roles use hexadecimal notation. For counter $\kappa$ concatenate $[H_{\mathtt{21}}(M\cat\kappa\cat\alpha)]_n$ for $\alpha=0,1,\ldots$ until $32+h+w$ bits are available. Both integers take four bytes. Parse that prefix into $(y,I,z)$ of widths $(32,h,w)$. Reject unless $y<\delta$ and $z<Z$.
+
+\topic{Accepted route}Decode $z$ in mixed radices $(2^b,O,t,N,\ldots,t,N)$, most significant digit first. This gives a bucket, initial owner and $r$ slot--rank pairs. A rank selects the zero-based lexicographic word of $\Doc$. Each slot becomes the owner at the next layer. A uniform raw trial succeeds with probability
+\begin{equation}\label{eq:tau}
+ \tau=\delta Z / 2^{32+w}.
+\end{equation}
+Conditional on success, $I$ and every radix digit are independent and uniform. The first success among independent trials has the same conditional law.
+
+\partpage{bottom}{Guarded graph and outer authentication}
+\topic{Bottom graph}Fix $I$ and a bucket. Layer zero has $O$ owners. Each of the remaining $r-1$ layers has $t$ owners. Every owner has a binary local tree with $t$ slots. Process layers backwards. All hashes here return their first $n$ bits and include the positional address in Section~\ref{wire}. A chain of capacity $c$ has positions $0,\ldots,c$. Step $j$ maps position $j$ to $j+1$.
+
+For slot $s$ of an owner at layer $\ell$, derive a guard source from secret $k_G$ with role 1. Apply $c_L$ role-2 steps. At the last layer apply one more role-2 step, numbered $c_L$, to produce the local leaf. At earlier layers hash the guard endpoint followed by the root of next-layer owner $s$ with role 3. Every current owner links slot $s$ to that same successor. The guard is specific to the current owner and slot.
+
+At a local parent of depth $d$ from the root, extend each child through $c_d$ role-4 steps and hash the ordered endpoints with role 5. For $d=L-1$ the children start at local leaves. Continue to $d=0$. Hash the layer-zero owner roots in a binary tree of height $u$ with role 6. Hash the resulting bucket roots in a tree of height $b$ with role 7. Height zero returns its input. Denote the resulting bottom root by $P_I$. The selected route controls which words are saved. It never changes $P_I$.
+
+\topic{Openings}Save the two Merkle authentication paths plus $r$ records. For a selected slot and its word $\e$, the record contains the guard at position $c_L-e_L$ and the other child's edge at position $c_d-e_d$ for each depth $d$. The verifier reconstructs layers in reverse order. It completes each guard, combines the successor if present, and climbs the local tree. At each level it evaluates the full selected edge and the remaining $e_d$ steps of its sibling. It finishes the owner and bucket paths to obtain $P'$.
+
+{\centering\includegraphics[width=0.98\linewidth]{link.pdf}\par}
+\note{\textbf{Figure 1.} One nonterminal link and its first local join for a selected left child. Green boxes denote supplied words. The next owner root comes from the next layer.}
+\heading{Outer encodings}
+For each $I$ and chain $j$, hash $k_G$ under role 9 and apply $a$ role-10 steps. Hash the ordered $m$ endpoints under role 11. They form one compressed leaf of a height-$h$ role-12 tree with root $A$. The outer signature discloses position $a-d_j$ on each chain. The vector $\boldsymbol d$ gives steps remaining to verify.
+
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrl@{}}
+\toprule
+Suite & $m$ & $a$ & $\sum d_j$ & Encoding of the 16-byte bottom root\\
+\midrule
+T18 & 35 & 15 & variable & 32 nibbles plus three checksum nibbles\\
+C18, C19, C19q & 21 & 127 & 709 & Lexicographic rank in bounded words\\
+C18v & 22 & 95 & 605 & Lexicographic rank in bounded words\\
+\bottomrule
+\end{tabular*}
+\end{center}
+For T18 read the 32 nibbles $f_j$ in order. Append $\sum_j(15-f_j)$ as three padded base-16 digits. Set $d_j=15-f_j$ on all 35 digits, including the checksum. Compact interprets all 128 bits of $P_I$ as an unsigned rank, starting at zero, among the indicated fixed-sum words.
+
+\partpage{wire}{Wire format and algorithms}
+\topic{Address}For graph roles use the following 22 bytes before the ordered input words. The first byte is the role itself, included only once. Unused fields are zero. All graph roles in this table are decimal. All five suites use coordinate zero and $I<2^{64}$.
+\[
+ \underbrace{s_8\cat 0_8\cat B_{16}\cat\ell_8\cat d_8\cat o_{16}
+              \cat p_{32}\cat i_{64}\cat j_{16}}_{\text{role, coordinate, bucket, layer, depth, owner, position, index, step}}
+\]
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+Role & Active fields & Payload in order\\
+\midrule
+1 & $i=I,B,\ell,o,p=s_{\rm slot}$ & $k_G$\\
+2, 3 & same, $j$ for role 2 & guard, then successor only for role 3\\
+4 & $i=I,B,\ell,o,d,p=\text{child},j$ & edge input\\
+5 & $i=I,B,\ell,o,d,p=\text{parent}$ & left and right endpoints\\
+6 & $i=I,B,d,p$ & owner-tree children\\
+7 & $i=I,d,p$ & bucket-tree children\\
+9, 10 & $p=I,o=\text{chain},j$ for role 10 & $k_G$ for 9, chain input for 10\\
+11 & $p=I$ & $m$ chain endpoints\\
+12 & $d,p$ & top-tree children\\
+\bottomrule
+\end{tabular*}
+\end{center}
+Positions start at zero within a level. Roles 6, 7 and 12 number parent levels from one above the leaves. For roles 4 and 5, $d$ is the local parent depth from the root. Children $2p$ and $2p+1$ belong to parent $p$. Distinct operators have distinct addresses. Shared successor roots are single vertices with several outgoing uses.
+
+\topic{Key generation}Sample the public seed, $k_G$ and $k_R$ independently and uniformly from $n$ bits. Construct the outer tree. Return the public key $\text{seed}\cat A$ and retain the secrets and public key. Public tree nodes may be cached. Every bottom graph can be regenerated from the seed, suite, $I$ and $k_G$.
+
+\topic{Signing}Try $\kappa=0,\ldots,2^{32}-1$ in order, returning $\fail$ if all fail. Regenerate the selected graph, collect openings and authenticate $P_I$ at $I$. Serialize $R$ (16 bytes), $\kappa$ (4 bytes) and the following 16-byte words in order. All Merkle paths start at the leaf end.
+\[
+ \underbrace{\text{bucket path}}_b\ \cat\
+ \underbrace{\text{owner path}}_u\ \cat\
+ \underbrace{(\text{guard},\text{sibling}_0,\ldots,\text{sibling}_{L-1})_{\ell=0}^{r-1}}_{r(L+1)}
+ \ \cat\ \underbrace{\text{outer words}}_m\ \cat\ \underbrace{\text{top path}}_h .
+\]
+\topic{Verification}Require a fixed suite, a 32-byte key, a 32-byte digest and exactly $20+16(b+u+r(L+1)+m+h)$ signature bytes. Recompute $M$ and decode only the submitted counter. Reject failed decoding. Recover $P'$, derive its remaining steps, finish the outer chains and recompute the leaf and path. Accept exactly on equality with $A$. Verification permits arbitrary $R$ and any passing counter. It cannot test how $R$ was generated.
+
+\partpage{correctness}{Correctness and repeated leaf use}
+\topic{Unranking}For an ordered vector of caps $C$ and total $s$, let $F(C,s)$ count bounded words of that total. The empty vector has count one at zero and zero elsewhere. Negative totals have count zero. For a first cap $a$ and suffix $C'$,
+\[
+ F((a,C'),s)=\sum_{j=0}^{\min(a,s)}F(C',s-j).
+\]
+Visit $j$ in increasing order. Subtract a whole interval's size when the residual rank is at least that size. Otherwise emit $j$ and recurse on the suffix with total $s-j$. The intervals partition $[0,F)$ by the recurrence. Induction on length gives a total, injective map with inverse obtained by summing the skipped intervals. This proves both the bottom and outer unrankings.
+
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrl@{}}
+\toprule
+$m$ & $a$ & Total & Exact number of outer codewords\\
+\midrule
+21 & 127 & 709 & 348676261534458454181054568286312592160\\
+22 & 95 & 605 & 343622633253843441745430208304202865536\\
+\bottomrule
+\end{tabular*}
+\end{center}
+Both capacities exceed $2^{128}$. Only the first $2^{128}$ ranks are used. The implementation stores proper suffix counts in 128-bit words. The artifact checks their maxima with unbounded integers and recomputes the two capacities by inclusion--exclusion.
+
+\begin{lemma}[Outer binding under forward disclosure]\label{lem:outer}
+For either encoding, the all-zero remaining vector is impossible. If $\boldsymbol d(P')\le\boldsymbol d(P)$ componentwise, then $P'=P$.
+\end{lemma}
+\begin{proof}
+For Compact, both sums are the same positive number. Any strict inequality would decrease the sum. Equality and injectivity give the claim. For T18 the displayed hypothesis makes each proposed start nibble at least its original value. A strict increase in a data nibble strictly lowers the numeric checksum. Componentwise increase of its three base-16 digits cannot lower it. Thus all data nibbles agree. If every remaining depth were zero, all data nibbles would be 15 and the checksum would be zero, contradicting three checksum nibbles of 15.
+\end{proof}
+
+\begin{claim}[Correctness]
+For every fixed function $\Hh$ and honestly generated key, every nonfailure signing output verifies. Repeating a leaf never changes its authenticated root.
+\end{claim}
+\begin{proof}
+The signer and verifier derive identical routes. In the last layer the disclosed guard suffix reaches the same endpoint. The final step yields the canonical leaf. In an earlier layer use the already recovered successor root in the ordered link. At each depth the selected child and sibling reach the same two endpoints as regeneration. Induct through local joins and both Merkle paths to recover $P_I$. All graph positions depend only on the key and identifiers. Thus every use of $I$ encodes the same $P_I$. The outer completions reach the original endpoints, and the ordered path returns $A$.
+\end{proof}

@@ -1,0 +1,64 @@
+\partpage{boundary}{Implementation and ledger boundaries}
+\topic{A fault-free signer is an assumption}Lemma~\ref{lem:outer} is useful only if every outer key authenticates a single value. A transient error in bottom regeneration can violate this invariant. Multiple distinct suffix vectors for one leaf invalidate the comparison in Lemma~\ref{lem:clean}. The benchmark checks the result in its caller, outside the timed signer. The Compact signer itself returns the serialized bytes without verifying them. In the cached T18 path, the final root comparison reads the cached root. It does not recompute that root from the emitted signature. A cached tree alone cannot certify that output.
+
+A hardened design should independently verify the final serialized signature against a trusted public key and the intended digest before releasing any bytes. On mismatch, suppress output, erase intermediate material and quarantine the key for review. A fault model must include the check, public-key storage, control flow and release path. The literature on SPHINCS+ redundancy \cite{fault} motivates these requirements. The experiment establishes no probability or work factor for a fault-induced forgery.
+
+\topic{Secrets and repeat requests}The fixture derives all seeds from public labels and provides no secure erasure guarantee. An implementation needs a cryptographic random generator, protected seed storage and a defined erasure policy. Deterministic $R$ makes an exact repeat idempotent in this proof. A hedged nonce could change the route on a repeat. It would require a specified derivation, revised signing budget and a proof for its transcript distribution. It would still leave the outer-root invariant to protect.
+
+\topic{Signing lifetime}The model counts distinct requests under a key across its entire lifetime. Different replacements, abandoned transactions and off-chain digests count even if a ledger never records them. Signing one identical digest twice gives identical bytes here. A chain nonce cannot account for all devices and restores. Without a reliable common record, conservatively count every signing operation. Stateless signature generation leaves rotation, backup coordination and lifetime enforcement to the wallet.
+
+\heading{QUAI accounts and Qi outputs}
+A QUAI account design could bind a key and suite in account state and send just the signature on later calls. The signed digest would need to commit to the chain, account, policy, replay protection and full action. For Qi, bind a version, suite and full key commitment in each output lock. A shard-routed address is a routing identifier. It cannot substitute for that authorization policy. Several inputs under one key could reference one witness if the signed digest commits to all inputs, outputs, fees and the witness assignment.
+
+A security argument over 32-byte digests excludes collisions in transaction encoding, replay across domains, migration authority and malicious key registration. Existing balances require a separately authorized upgrade. These experiments change no address rule and move no funds. Both client implementations would need agreement on consensus parsing, activation, resource charges and reorganization behavior before deployment.
+
+\partpage{replication}{Reproduction and evidence boundaries}
+From the root of the extracted archive, run the commands below. Python 3.10 or later suffices for the numerical and vector checks. The second command also needs the pinned Lean 4.36.0 toolchain. The third needs a Rust toolchain with rustfmt and Clippy, a C compiler, a linker and \file{shasum}. The supplied Cargo source replacement works offline.
+\begin{verbatim}
+python3 -B reproduce.py
+python3 -B reproduce.py --lean --sensitivity
+python3 -B reproduce.py --bench fresh-run
+\end{verbatim}
+The first command verifies the manifest, reconstructs both summaries from nanoseconds, checks signatures and mutations, recomputes the primary intervals and runs the small-graph check. The second also checks the 20 sensitivity intervals and the Lean certificate. The last creates a new directory and compares the new Compact vectors byte for byte. Wall times may change. The PDF source, plotting script and raw integer intervals are included.
+
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}ll@{}}
+\toprule
+Claim & Artifact path or symbol\\
+\midrule
+Addresses and role hashes & \file{lab/src/hash.rs}, \file{Addr::write}, \file{Context}\\
+Graph and counter & \file{lab/src/bottom.rs}, \file{decode}, \file{regenerate}, \file{recover}\\
+Compact code and signing & \file{lab/src/bin/compact.rs}, \file{Code}, \file{Key}, \file{Suite}\\
+T18 checksum and signing & \file{lab/src/wrapper.rs}, \file{digits}, \file{Fixture}\\
+Independent parsing & \file{lab/check.py}, \file{lab/compact_check.py}\\
+Coverage and lifetime & \file{lab/coverage_bound.py}, \file{proof/sensitivity.py}\\
+Timing records & \file{data/A/compact.csv}, \file{data/B/compact.csv}\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\topic{Observed checks}Both runs have 5,140 timing rows and the same 104 Compact vectors. Python accepted all 104 and rejected 1,248 selected mutations per run. A separate T18 fixture set has 31 accepted vectors and 403 rejected mutations. The timed control emitted timings only. The Rust source in B adds a test-only ledger module to the archived A driver. Both recorded the same release executable digest. A separate offline build had a different binary digest and identical Compact vectors. These observations establish consistency for these inputs. They do not prove code equivalence.
+
+\topic{Mechanization}The Lean file \file{proof/Compact.lean} proves the fixed-sum comparison, conditional outer binding and propagation along a verification trace. Its \file{clean_rejection} theorem takes the inverse rank, path, exposure, local hash and uncovered-route premises explicitly. Sections~\ref{correctness}--\ref{impossible} supply the mathematical arguments. For T18, \file{checksum_binding} checks the dominance argument assuming the sum of remaining data digits plus the base-16 value of remaining checksum digits is 4,095. The encoding-to-list correspondence, address instantiation, probabilistic hybrids and quantum norm inequalities are paper proofs. No proof assistant has verified those steps, the Rust binary or the SHA-256 substitution.
+
+\partpage{prior}{Related work and references}
+Ren and Yu \cite{ren} supply the guarded graph, route selection and coverage recurrence. Their fixed-quota rows \cite{params} are inputs to this experiment. The complete QBG1 byte domains, suite identifiers and choice of a single constant-sum outer layer are local choices. The enumerative outer encoding follows \cite{zhang}. The control uses a checksum with the same local hash domains. Both wrappers use a distinct format from SLH-DSA in FIPS 205 \cite{fips}.
+
+The distinction between signature compression and a full proof also arises in SPHINCS+C \cite{compress}. A formal treatment of SPHINCS+ \cite{verified} concerns a different algorithm. Its guarantees do not transfer to these graphs or the rejection counter. The present argument instead couples a full-function random oracle to an experiment in which a fresh accepting transcript is impossible. The hash function's compression interface, padding structure, hardware behavior and leakage remain outside that model.
+
+\side{\textbf{Conclusion.} For further experiments, C19 minimizes observed Compact signing latency for stored keys. C18 and C18v fit a supplied key under the payload target. All five suites require independent review of the proof, signer hardening and enforceable lifetime policies. The current artifacts are unsuitable for protecting funds.}
+
+\begingroup\small
+\renewcommand{\refname}{Sources}
+\begin{thebibliography}{9}\raggedright
+\setlength{\itemsep}{3pt}\setlength{\parskip}{0pt}
+\bibitem{ren} C. Ren and H. Yu. \href{https://opencryptology.org/2026/2502}{Shorter Hash-Based Signatures via Guarded Sharing in a DAG Model}. Cryptology ePrint Archive 2026/2502, 2026. Sections 2, 4 and 5.
+\bibitem{params} Blockstream Research. \href{https://github.com/BlockstreamResearch/SPHINCS-Parameters/tree/b84af7a921639217e6f5e3368294bca5facd735a/bgs_cc}{SPHINCS-Parameters, BGS-CC parameter sets}. Revision \file{b84af7a92163}, files \file{q20_sets.csv} and \file{q24_sets.csv}.
+\bibitem{zhang} K. Zhang, H. Cui and Y. Yu. \href{https://opencryptology.org/2023/850}{Revisiting the Constant-sum Winternitz One-time Signature with Applications to SPHINCS+ and XMSS}. CRYPTO 2023, pp. 455--483. Full version 2023/850.
+\bibitem{bbbv} C. H. Bennett, E. Bernstein, G. Brassard and U. Vazirani. \href{https://arxiv.org/abs/quant-ph/9701001}{Strengths and Weaknesses of Quantum Computing}. SIAM Journal on Computing 26(5), 1997.
+\bibitem{fault} A. Genêt. \href{https://opencryptology.org/2023/042}{On Protecting SPHINCS+ Against Fault Attacks}. Cryptology ePrint Archive 2023/042, 2023.
+\bibitem{compress} M. Kudinov, A. Hülsing, E. Ronen and E. Yogev. \href{https://opencryptology.org/2022/778}{SPHINCS+C. Compressing SPHINCS+ With (Almost) No Cost}. Cryptology ePrint Archive 2022/778, 2022.
+\bibitem{verified} M. Barbosa, F. Dupressoir, A. Hülsing, M. Meijers and P.-Y. Strub. \href{https://opencryptology.org/2024/910}{A Tight Security Proof for SPHINCS+, Formally Verified}. Cryptology ePrint Archive 2024/910, 2024.
+\bibitem{fips} NIST. \href{https://csrc.nist.gov/pubs/fips/205/final}{Stateless Hash-Based Digital Signature Standard}. FIPS 205, August 2024. Reference standard for SLH-DSA.
+\end{thebibliography}
+\endgroup

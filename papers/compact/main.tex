@@ -1,0 +1,82 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[letterpaper,left=0.97in,right=0.97in,top=1.05in,bottom=0.96in,headheight=15pt,headsep=15pt,footskip=30pt]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,graphicx,xcolor,fancyhdr}
+\usepackage{hyperref}
+\definecolor{navy}{HTML}{14273B}
+\definecolor{wine}{HTML}{AC2F36}
+\definecolor{slate}{HTML}{40536B}
+\definecolor{teal}{HTML}{006568}
+\definecolor{tint}{HTML}{EDF3F6}
+\hypersetup{pdftitle={Quai Compact. Stateless hash-based signatures for account and UTXO authorization},pdfauthor={Quai Research},pdfsubject={Construction, security in the quantum random oracle model and reproducible measurements},pdfkeywords={QBG1, BGS-CC, Winternitz, post-quantum signatures, Quai, Qi},colorlinks=true,linkcolor=teal,urlcolor=teal,citecolor=teal}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily\small\bfseries\color{wine}QUAI\enspace\color{navy}RESEARCH}
+\fancyhead[R]{\sffamily\footnotesize\color{slate}CRYPTOGRAPHY\enspace / \enspace QBG1 COMPACT}
+\fancyfoot[L]{\sffamily\footnotesize\color{slate}Research preprint\enspace / \enspace 17 December 2026 \enspace / \enspace v1}
+\fancyfoot[R]{\sffamily\small\bfseries\color{navy}\thepage}
+\renewcommand{\headrulewidth}{0.45pt}
+\renewcommand{\footrulewidth}{0.3pt}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt plus 1pt minus 1pt}
+\setlength{\abovedisplayskip}{6pt plus 2pt minus 2pt}
+\setlength{\belowdisplayskip}{6pt plus 2pt minus 2pt}
+\setlength{\abovedisplayshortskip}{3pt}\setlength{\belowdisplayshortskip}{4pt}
+\renewcommand{\arraystretch}{1.13}
+\setlength{\tabcolsep}{5pt}
+\raggedbottom
+\setlength{\emergencystretch}{2em}
+\newcommand{\heading}[1]{\par\medskip{\sffamily\bfseries\large\color{navy}#1\par}\nobreak}
+\newcommand{\topic}[1]{\textbf{\color{navy}#1.}\enspace}
+\newcommand{\partpage}[2]{\clearpage\phantomsection\refstepcounter{section}\label{#1}\pdfbookmark[1]{\thesection. #2}{bookmark#1}{\sffamily\bfseries\fontsize{17}{21}\selectfont\color{wine}\thesection\quad\color{navy}#2\par}\vspace{2pt}}
+\newcommand{\side}[1]{\par\smallskip\begingroup\setlength{\fboxsep}{9pt}\colorbox{tint}{\parbox{\dimexpr\linewidth-18pt\relax}{\small\color{navy}#1}}\endgroup\par}
+\newcommand{\note}[1]{{\small\color{slate}#1\par}}
+\newcommand{\file}[1]{\texttt{\small\detokenize{#1}}}
+\newcommand{\Hh}{\mathcal H}
+\newcommand{\Doc}{\mathcal D}
+\newcommand{\Raw}{\mathsf{Raw}}
+\newcommand{\e}{\boldsymbol e}
+\newcommand{\sg}{\mathsf{Sign}}
+\newcommand{\ver}{\mathsf{Verify}}
+\newcommand{\game}[1]{\mathsf{#1}}
+\newcommand{\Ex}{\mathbb E}
+\newcommand{\xor}{\oplus}
+\newcommand{\cat}{\mathbin\Vert}
+\newcommand{\bb}[3]{\operatorname{Bin}(#1,#2\,;#3)}
+\newcommand{\cnum}[1]{\textsf{C#1}}
+\newcommand{\sig}{\sigma}
+\newcommand{\fail}{\perp}
+\newtheoremstyle{compact}{6pt}{4pt}{\normalfont}{}{\sffamily\bfseries\color{navy}}{.}{0.5em}{}
+\theoremstyle{compact}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newtheorem{claim}{Proposition}
+\begin{document}
+\color{navy}
+\pdfbookmark[0]{Quai Compact}{cover}
+{\sffamily\bfseries\fontsize{31}{36}\selectfont Quai Compact\par}
+{\sffamily\fontsize{17}{21}\selectfont Stateless hash-based signatures for account\\and UTXO authorization\par}
+\vspace{5pt}
+{\sffamily\bfseries\color{wine}Quai Research}\hfill{\sffamily\small Preprint\enspace / \enspace Security analysis and measurements}\par
+\heading{Abstract}
+Quai Compact authenticates a guarded, shared graph with a single Merkle tree of constant-sum Winternitz keys. Encoding the full 128-bit bottom root as a rank fixes the outer verification work. Four experimental suites give 1,460- or 1,492-byte signatures with 32-byte public keys. Two serial executions of the same deterministic workload on an Apple M1 Pro produced identical signature bytes. The 95th percentile of verification ranged from 38.4 to 46.3\,$\mu$s across the eight Compact samples. Of 8,000 timed calls, 131 took at least 50\,$\mu$s.
+
+We give a proposed multi-user unforgeability proof for the secret-seeded construction in the quantum random oracle model. It permits adaptive classical signing requests and arbitrary superposition queries to the hash function. The proof treats nonce derivation, counter selection, graph reuse, root authentication and the verifier's entire accepted language together. The bound uses the probability that prior routes cover an independent raw encoding. At the modeled signing limits this probability is below $2^{-128}$ in all four suites. The quantum bound grows quadratically in queries. Its exponent is substantially smaller than 128.
+\heading{What fits in 1,500 bytes?}
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Suite & Signature & With key & Sign, ms & Verify p95, $\mu$s\\
+\midrule
+compact18      & 1,460 & 1,492 & 201.8 / 197.7 & 45.0 / 45.4\\
+compact18-v    & 1,460 & 1,492 & 351.1 / 353.8 & 38.8 / 38.4\\
+compact19      & 1,492 & 1,524 & 48.6 / 48.2   & 43.4 / 43.5\\
+compact19-q24  & 1,492 & 1,524 & 2,500.8 / 2,528.0 & 44.1 / 46.3\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\note{Bytes exclude framing and transaction data. Signing times are medians. Pairs give runs A and B. A QUAI account could store the key once. A Qi spend supplying keys adds 32 bytes per distinct authorizing key.}
+\side{\textbf{Scope.} This preprint is open for cryptographic review. The formal result concerns an ideal hash and private, uniformly sampled secrets. The timed program uses public fixtures. Lean verifies selected deterministic lemmas. No network rule, security category or production approval follows from these results.}
+\input{section-design}
+\input{section-proof}
+\input{section-coverage}
+\input{section-measurements}
+\input{section-notes}
+\end{document}

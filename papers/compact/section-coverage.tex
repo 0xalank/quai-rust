@@ -1,0 +1,91 @@
+\partpage{coverage}{Probability of a covered encoder trial}
+This specialization derives the $K=1$ calculation of Ren and Yu \cite[Sec.~5.3, Eqs.~21--28 and 31]{ren} for the mask in Lemma~\ref{lem:closure}. Index 0 is the local root depth. Index $L$ is the guard. Write $B(m,p;k)$ for the probability of exactly $k$ successes in $m$ independent trials of probability $p$, zero outside its support.
+
+\topic{One owner}Fix a target slot and target word $\e$. A prior visit to this slot supplies coordinate $d$ exactly when its word $\boldsymbol f$ has $f_d\ge e_d$. A different slot first diverging at $j$ supplies the sibling at $j$ for free because it traversed that whole edge. At depths before $j$ it uses the same sibling rule. Deeper edges and the target guard are unavailable from this visit. These are precisely the marks of Section~\ref{mask}.
+
+For $A\subseteq\{0,\ldots,L\}$ count same-slot and different-slot choices respectively that supply none of $A$,
+\begin{align}
+ a_{\e}(A)&=\#\{\boldsymbol f\in\Doc:\ f_d<e_d\text{ for all }d\in A\},\\
+ g_{\e}(A)&=\sum_{\substack{0\le j<L\\j\notin A}}2^{L-j-1}
+       a_{\e}(A\cap\{0,\ldots,j-1\}).
+\end{align}
+The weight counts slots with that first divergence. Among $m$ matching-owner visits let $v$ match the slot. The guard forces $v>0$. Set $f(m,0)=0$. For $v>0$, inclusion--exclusion over missing coordinates and averaging the target give
+\begin{equation}\label{eq:local}
+ f(m,v)=\frac1N\sum_{\e\in\Doc}\sum_{A}(-1)^{|A|}
+ \left(\frac{a_{\e}(A)}{N}\right)^v
+ \left(\frac{g_{\e}(A)}{(t-1)N}\right)^{m-v}.
+\end{equation}
+An exponent zero contributes one, including at zero base. A single same-slot history must equal the target word by the fixed sum, so $f(1,1)=1/N$.
+
+\topic{Shared successors}Let $k$ histories match the target $I$ and bucket. If $j$ also match its current owner, then $v$ of those following the target slot stay matched. The other $k-j$ histories can rejoin through that same slot under different owners. This event is independent of local coverage. All next-layer digits are fresh. Thus the joint probability of covering this layer and reaching $j'$ matches is
+\begin{equation}
+ M_k[j,j']=\sum_{v=1}^j B(j,1/t;v) f(j,v) B(k-j,1/t;j'-v).
+\end{equation}
+Use indices $0,\ldots,k$ and row vector $\pi_k[j]=B(k,1/O;j)$. By conditioning on the first owner and iterating $r$ times, the complete raw probability is
+\begin{equation}\label{eq:coverage}
+ \rho(S)=\tau\sum_{k=0}^{S} B(S,2^{-h-b};k)\ \pi_k M_k^r\boldsymbol 1.
+\end{equation}
+Only the fresh target pays $\tau$. Each history was already selected by rejection sampling.
+
+\partpage{numeric}{Numerical bounds and signing limits}
+\topic{Interval arithmetic}The primary calculation groups equal pairs $(a,g)$ in \eqref{eq:local} with signed integer multiplicities. All cancellation occurs before division. It evaluates $m\le24$ exactly, bounding larger $m$ by zero and one for $v>0$. After that step all matrix operations are nonnegative. Rounding each division down or up at scale $2^{320}$ encloses the exact result. Initialize the binomial mass at zero by repeated squaring, then use adjacent probability ratios. For $k>K_0$, the omitted mass is at most $\binom{S}{K_0+1}2^{-(h+b)(K_0+1)}$ by the expectation of $\binom{k}{K_0+1}$. Use $K_0=64$ for Compact and 100 for T18 at the listed quotas.
+
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Suite & $N$ & $w$ & $1/\tau$ & $-\log_2 \rho_{\rm upper}$ & Relative width below\\
+\midrule
+T18  & 833 & 169 & 126,185 & 128.002148 & $2.4\cdot10^{-25}$\\
+C18  & 31,815 & 135 & 1,209,211 & 128.002603 & $1.2\cdot10^{-25}$\\
+C18v & 47,359 & 123 & 4,152,915 & 128.010814 & $6.4\cdot10^{-40}$\\
+C19  & 28,154 & 135 & 200,501 & 128.017584 & $8.8\cdot10^{-39}$\\
+C19q & 47,359 & 125 & 18,788,361 & 128.003279 & $1.8\cdot10^{-33}$\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\note{At $S$ in Section~\ref{design}. Relative width is $(\rho_{\rm upper}-\rho_{\rm lower})/\rho_{\rm lower}$. All five upper numerators are strictly below $2^{192}$ on denominator $2^{320}$. Displayed logarithms are rounded.}
+
+\heading{Changing the number of distinct requests}
+A second evaluation uses the same local formula through 48 visits, scale $2^{384}$ and a factorial tail below $2^{-210}$. It averages the successor vector by repeated Bernoulli steps instead of constructing a matrix. With $u$ the current vector, one such step maps $u_j$ to $((t-1)u_j+u_{j+1})/t$. After $k-j$ steps this integrates the final binomial in $M_k$. Both endpoints round to the values below.
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+$-\log_2 \rho$ & T18 & C18 & C18v & C19 & C19q\\
+\midrule
+$S/16$ & 157.55 & 139.76 & 139.20 & 140.49 & 139.39\\
+$S$    & 128.00 & 128.00 & 128.01 & 128.02 & 128.00\\
+$2S$   & 116.77 & 123.88 & 124.02 & 123.39 & 123.94\\
+$4S$   & 103.71 & 119.12 & 119.35 & 117.92 & 119.21\\
+\bottomrule
+\end{tabular*}
+\end{center}
+\topic{Small-graph check}With $O=2$, $L=r=2$, caps $(1,1,1)$ and $E=1$, a fixed bucket and index admit 288 routes. Symbolic forward closure over all pairs of histories and targets gives $285{,}600/23{,}887{,}872=2975/248832$, exactly the matrix prediction. One history gives $1/288$. This checks shared successors at small scale.
+
+\partpage{interpretation}{Reading the security bound}
+\topic{Verification work}For $g=\lceil(32+h+w)/n\rceil=2$, the maximum number of full-function invocations needed by an accepting Compact verification is
+\begin{equation}
+ V_i=1+g+b+u+r\left(E+\sum_{d<L}c_d+L+1\right)+\sum_j d_j+1+h .
+\end{equation}
+The terms count message hashing, route blocks, both bottom paths, local work, outer chains, compression and the top path. A local record spends $E$ variable steps in total, plus all selected edges, $L$ joins and one terminal or link. The resulting counts are 1,034, 892, 1,030 and 999 in Compact order. For T18 bound the outer sum by $35\cdot15$, giving $V_i\le906$. A long compression counts as one full-function call even when SHA-256 needs several blocks.
+
+\heading{Example bounds on forgery probability}
+Use $V=1{,}034$, $S_i\le 2^{24}$ for the collision terms, and $\rho_i(S_i)\le 2^{-128}$ when each suite respects its own quota. The last inequality follows from monotone inclusion of histories and Section~\ref{numeric}. Charge independent seed collisions as if all users shared a suite. Entries are integers $b$ such that Theorem~\ref{thm:main} implies $\Pr[\game{win}]\le 2^{-b}$. A dash means the displayed bound gives no improvement over one.
+\begin{center}\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Honest keys & $q=2^{32}$ & $2^{40}$ & $2^{48}$ & $2^{56}$ & $2^{60}$\\
+\midrule
+One & 59 & 43 & 27 & 11 & 3\\
+$2^{20}$ & 41 & 25 & 9 & --- & ---\\
+\bottomrule
+\end{tabular*}
+\end{center}
+The script tests these inequalities with rational arithmetic by isolating the square root and checking the sign before squaring. For one key and $2^{40}$ quantum queries, $2^{-43}$ is a conservative upper bound. It is neither a measured success rate nor a lower bound on the best possible attack. A coverage exponent near 128 cannot establish 128 bits of quantum security or a NIST security category. A sum of upper bounds exceeding a target also cannot establish an attack.
+
+\heading{Signing failure}
+With fresh independent encoder rows a slot exhausts its counter space with probability $(1-\tau)^{2^{32}}$. In C19q this is about $2^{-329.8}$. For adaptive requests the shadow comparison also controls exhaustion. Use the event of any failure as the final test with no verifier. Union bound over presampled slots, add collisions, then apply Lemma~\ref{lem:hybrid} to obtain
+\[
+ \Pr[\text{any failure}]\le\min\left\{1,\epsilon_{\rm scope}+
+ \left(2q\,2^{-n/2}+\sqrt{D_M+\sum_i S_i(1-\tau_i)^{2^{32}}}\right)^2\right\}.
+\]
+A real signer must report failure and suppress output. The Compact fixture aborts on exhaustion.

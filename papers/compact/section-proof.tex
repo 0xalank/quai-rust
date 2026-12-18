@@ -1,0 +1,122 @@
+\partpage{experiment}{Security experiment and main bound}
+Fix $U$ honest keys in advance, each in a specified suite. In the quantum random oracle model (QROM), $\Hh$ is one uniformly random function on byte strings with $\mu$-bit outputs. Access is the unitary $|z,a\rangle\mapsto|z,a\xor\Hh(z)\rangle$, including the unused output bits. Any finite circuit uses a finite input domain, which suffices for the sampling arguments below. Auxiliary input is independent of the function and key coins. The game is as follows.
+
+\textbf{1.} Generate the keys of Section~\ref{wire} with a common oracle. Give the adversary all public keys and suites. A scope is the pair of suite and public seed.
+
+\textbf{2.} Allow arbitrary quantum computation, at most $q$ public oracle calls, and interleaved classical requests $(i,x)$ to sign 32-byte strings. Each key admits at most $S_i$ distinct requested strings, with $S_i\le 2^{32}$. Return the deterministic signature or $\fail$. A repeat has the original answer. An unsuccessful query still consumes freshness. Internal honest calls are private.
+
+\textbf{3.} Measure one classical output $(i,x,\sigma)$. Win if $i$ is an honest key, $x$ was never requested under $i$, and $\ver_i(x,\sigma)=1$. This is ordinary existential unforgeability under adaptive chosen-message attack (EUF-CMA) over digests.
+
+\topic{Coverage}A history consists of independent routes distributed as successful trials, including their indices. Given $S$ such routes, mark the positions of Section~\ref{mask}. For one independent \emph{raw} encoder trial, let $\rho_i(S)$ be the probability it passes both tests and every requested guard and sibling position is marked. The probability averages over the history. Section~\ref{coverage} computes it.
+
+\begin{theorem}[Proposed QROM bound]\label{thm:main}
+Let $V$ bound one final verification in full-function calls and put $T=q+V$. Define
+\begin{align*}
+ \epsilon_{\rm scope}&=2^{-n}\sum_s {U_s\choose 2},&
+ D_M&=2^{-\mu}\sum_i {S_i\choose 2},\\
+ p&=2^{-n}+2^{-\mu}\max_i S_i+\sum_i\rho_i(S_i),
+\end{align*}
+where $U_s$ counts keys of suite $s$. For independent key generation,
+\begin{equation}\label{eq:main}
+ \Pr[\game{win}]\le
+ \min\!\left\{1,\ \epsilon_{\rm scope}+
+  \left(2T\,2^{-n/2}+\sqrt{D_M+4T^2p}\right)^2\right\}.
+\end{equation}
+For distinct scopes fixed independently of the oracle, omit $\epsilon_{\rm scope}$. With classical public queries the bound improves to
+$\min\{1,\epsilon_{\rm scope}+T2^{-n}+D_M+Tp\}$.
+\end{theorem}
+The proof below constructs both hybrids. It allows any accepted counter and randomizer, even if honest signing would never produce that pair. It excludes signing in superposition, key corruption, leakage and faults.
+
+\partpage{couple}{Oracle coupling and canonical labels}
+\begin{lemma}[Query comparison]\label{lem:hybrid}
+Consider two experiments with the same random tapes and common intervening operations, differing only in at most $T$ public oracle slots. Oracles may be controlled by the classical history. In the reference experiment let $\eta_j$ be the expected squared amplitude on inputs where the two answers at slot $j$ differ, evaluated with the \emph{same} tape and history. For any common final test with probabilities $P$ and $P_0$,
+\[
+ \left|\sqrt P-\sqrt{P_0}\right|\le 2\sum_{j=1}^{T}\sqrt{\eta_j}.
+\]
+For classical queries $|P-P_0|\le\sum_j\eta_j$.
+\end{lemma}
+\begin{proof}
+Use orthogonal inaccessible registers for tapes and copies of classical measurement results. Implement the intervening channels isometrically, retaining discarded registers. Group all operations between consecutive public calls into one common map, controlled on histories, and pad unused slots by the identity. Include the final verifier in the public calls. At a given slot both oracle unitaries agree off the disagreement subspace. Their difference has operator norm at most two on it. Acting on the reference pre-query state therefore costs at most $2\sqrt{\eta_j}$ in Euclidean norm, averaging tapes by the squared norm of the direct sum.
+
+Telescope the two circuits using a reference prefix and the other suffix at each replacement. Suffix isometries preserve the norm. Apply the triangle inequality, then project onto success and use the reverse triangle inequality. This is a query-magnitude hybrid in the style of \cite{bbbv}. In a classical coupling transcripts agree until the first differing answer. A union bound on reference visits gives the second statement.
+\end{proof}
+
+\heading{Sampling the real oracle}
+Condition on distinct scopes, losing at most $\epsilon_{\rm scope}$ by a union bound. Instantiate every bottom graph and top tree conceptually. A vertex $v$ is a single addressed application of a graph hash, with canonical ordered payload $X_v$. Its label $Y_v$ is the first $n$ output bits. Chain position zero denotes the preceding value. Shared successors retain one identity. A bottom root controls outer \emph{selection} only. It is never a payload in the construction of the outer tree.
+
+Sample independent uniform $Y_v$ for every vertex and independent uniform padding for unused output bits. At each address override an independent background function $B$ at payload $X_v$ with this full output. Source payloads are $k_G$. For every digest $x$ independently sample $R_x$ and $M_x$ and override role \texttt{22} at $(k_R,x)$ and role \texttt{20} at $(R_x,A,x)$ accordingly. Supply independent unused bits wherever necessary. Leave role \texttt{21} unchanged.
+
+The programming has exactly the real law. In topological order each prescribed input depends only on preceding answers and coins, and its role, address or digest makes it a new input. Every unprogrammed answer stays independent. No conditioning excludes equal \emph{values} at different vertices.
+
+\partpage{mask}{Visibility and hidden inputs}
+A visibility mask records positions in the canonical graph. It is an analytical overestimate of what a transcript reveals by forward computation. It never identifies positions because their bit strings happen to coincide.
+
+\textbf{Initially} mark all outer endpoints, compressed leaves and top Merkle nodes. Also mark every bottom $P_I$, every owner root at every layer and every owner- and bucket-tree node. Keep both secret seeds hidden. These initial allowances simplify the proof. The experiment gives the adversary only the specified public keys.
+
+\textbf{After each success} mark the outer suffix $[a-d_j(P_I),a]$ on each selected chain. In the chosen bucket at $I$, for each visited owner mark the selected guard suffix $[c_L-e_L,c_L]$, the resulting leaf, each full selected edge, the other edge's suffix $[c_d-e_d,c_d]$ and the joins on the path. Take the union over successes. An exposed position zero marks its underlying word. Marking a hash output alone gives no mark to its inputs.
+
+\begin{lemma}[Closure]\label{lem:closure}
+The mask contains every disclosed graph word and is forward closed for non-source operators.
+\end{lemma}
+\begin{proof}
+All chain marks are suffixes. A marked guard endpoint comes from a visit to that slot, so its terminal leaf or link is marked. Any two marked edge endpoints of a local join require a visit through that parent, which marked its join. A marked internal child can start an edge only on the visited path or as a sibling opened at zero. Both cases already mark its full outgoing chain. A successor shared by several owners is always a marked owner root. A link still needs its own guard. The remaining compression and path outputs are marked initially. These facts continue to hold under unions.
+\end{proof}
+
+\topic{Shadow experiment}Use the same signer map on tapes in both experiments. It reads canonical words, nonce pairs and the unchanged counter rows. In the shadow public oracle, remove role-1, role-9 and role-\texttt{22} overrides permanently. Enable a non-source graph override exactly when all parents are marked. Enable a role-\texttt{20} override for $x$ once $x$ is requested from that signer, including failure. Elsewhere use $B$. Apply this rule to the final verifier as well.
+
+\begin{lemma}[Hidden-input cost]\label{lem:hidden}
+At any public slot of the shadow experiment, expected mass on disagreements with the real oracle is at most $2^{-n}$.
+\end{lemma}
+\begin{proof}
+Fix the background, public scopes and initial marks. Defer sampling hidden labels. Induct on classical transcript branches. Shadow calls read only marked words, previously assigned digest pairs and background. A new request selects a route using its independent pair and role \texttt{21}. The new mask depends on that route and initially marked $P_I$. The response uses only newly or previously marked values. Thus the conditional quantum state on each branch is independent of all still hidden labels, unused pairs and secret seeds.
+
+A basis input specifies one scope and at most one relevant address or digest. A disagreement requires a correct guess of $k_G$, $k_R$, an unused $R_x$ or one hidden parent. Each guess succeeds with probability at most $2^{-n}$. Average with the squared amplitudes of the independent query state.
+\end{proof}
+
+\partpage{clean}{Presampling and removing successful trials}
+\topic{First comparison}Because a single input identifies at most one hidden entry, the loss in Lemma~\ref{lem:hidden} does not scale with the number of graph vertices. Lemma~\ref{lem:hybrid} gives
+\begin{equation}\label{eq:shadow}
+ \sqrt{P_{\rm real}}\le\sqrt{P_{\rm shadow}}+2T\,2^{-n/2}.
+\end{equation}
+This comparison is complete before any conditioning on representative collisions or future counter rows.
+
+\heading{Assigning requests to independent slots}
+In shadow, unused digest pairs are invisible until the first signing request for their digest. Preassign $S_i$ independent pairs to numbered slots of each key and consume one on each new digest, caching repeats. This is the same distribution by deferred sampling, even when earlier public queries touched the corresponding role-\texttt{20} address. They saw independent background.
+
+Within-key collisions of slot representatives $M$ have probability at most $D_M$. Condition on their absence. For each scope reserve \emph{all} role-\texttt{21} rows of the slot representatives, for every counter and needed block. These rows are independent random arrays because their addresses are distinct and chosen independently of the background. This statement concerns the presampled arrays before the adversary runs. Conditioning on an adaptively stopped transcript would not justify it.
+
+Read each slot's first passing route. Replace a slot with no success by an independent accepted route for analysis only. Include unused slots as well. The resulting full histories $F_i$ consist of $S_i$ independent accepted routes. Actual disclosures are subsets of their masks on every execution. The real shadow signer still returns $\fail$ on exhaustion.
+
+\heading{Three classes of marks on the background}
+Fix the slot pairs, reserved rows, padding routes and graph tapes. For scope $i$ let $p_i(F_i)$ be the raw probability of passing and being covered by $F_i$. Thus $\Ex p_i(F_i)=\rho_i(S_i)$. Define marks on the remaining independent background draws.
+
+\textbf{Graph.} For every well-formed verification address $v$ and each payload separately, mark a background output whose first $n$ bits are $Y_v$. Density $2^{-n}$.
+
+\textbf{Message.} Mark a role-\texttt{20} background output equal to any reserved representative of the same scope. Density $S_i2^{-\mu}$.
+
+\textbf{Encoder.} For each nonreserved pair $(M,\kappa)$ group all its required role-\texttt{21} outputs into one vector. Mark it if it passes and its route is covered. Density $p_i(F_i)$. Each block of that vector shares one mark. Unused blocks are unchanged.
+
+The reserved sets include future slots. This order of sampling is valid because representative tapes are independent of the role-\texttt{21} background. The padding routes are independent of all unreserved rows. They change only the analytical coverage test. No clean signing response reads a modified encoder row.
+
+\partpage{impossible}{The clean experiment and final reduction}
+For each independent background draw or grouped vector, sample a value conditional on being unmarked. This is the clean background. Separately draw an independent Bernoulli flag of the specified density and, for a set flag, replace the value by a draw conditional on being marked to recover shadow. Ignore a zero-probability branch. The clean law exists since the acceptance probability is strictly below one and both other densities are below one. Keep active overrides and all reserved rows unchanged.
+
+\begin{lemma}[Cost of cleaning]\label{lem:cost}
+Conditionally on distinct representatives, the root-success-probability difference between shadow and clean is at most $2T\sqrt p$.
+\end{lemma}
+\begin{proof}
+Given the fixed tapes of Section~\ref{clean}, the clean computation, including signer and verifier, is independent of the flags. The signer uses reserved rows only. Each basis query touches at most one flag, even for a grouped encoder vector. A bound on conditional expected disagreement mass is $2^{-n}+2^{-\mu}\max_i S_i+\sum_i p_i(F_i)$, since total query mass is at most one. Average the sum over full histories before applying Lemma~\ref{lem:hybrid}. This permits an adaptive choice of user and queries entangled across encoder blocks.
+\end{proof}
+
+\begin{lemma}[Clean rejection]\label{lem:clean}
+The clean experiment cannot accept a fresh forgery.
+\end{lemma}
+\begin{proof}
+A fresh digest forces a background role-\texttt{20} result, hence a nonreserved representative. A passing encoder vector at the proposed counter must then be uncovered by the full history. On the other hand, any verification hash returning its designated graph label must have used an active override. The clean background excludes the label at every payload of this address. Therefore all its ordered inputs were canonical and marked. This applies separately at each position even when two labels coincide numerically.
+
+Start from the public root. Apply this implication down the top path, through the leaf compression and backwards along each completed outer chain. Even a zero-step word is an input to compression. Every supplied position is marked. An unused index has endpoints only, impossible by Lemma~\ref{lem:outer}. At a used index, all disclosures began at the same $a-d_j(P_I)$. The proposed remaining vector is componentwise at most $\boldsymbol d(P_I)$, so $P'=P_I$.
+
+Continue from this canonical bottom root down the bucket and owner paths, local joins, both child chains and each link or terminal guard. Zero-length paths simply identify their endpoints. Every supplied guard and sibling is marked by the actual history and hence by the full history. This contradicts noncoverage.
+\end{proof}
+
+\topic{Proof of Theorem~\ref{thm:main}}Lemmas~\ref{lem:cost} and \ref{lem:clean} imply $P_{\rm shadow}\le D_M+4T^2p$ after restoring collisions. Substitute in \eqref{eq:shadow}, square, and restore the scope event. For classical queries, use the two linear bounds in Lemma~\ref{lem:hybrid} instead. \hfill$\square$

@@ -14,7 +14,7 @@ The default build and runtime have **zero Go toolchain or Go runtime dependency*
 - **Public libp2p Networking**: Kademlia DHT (`/quai/kad/1.0.0`), GossipSub with conservative peer/topic scoring and protocol validators, AutoNAT, DCUtR hole punching, relay client + optional circuit relay server (`--p2p-relay-service`), full `handleRequest` peer serving across prime/region/zone views, and optional block/workshare publishing (`--p2p-publish`).
 - **Storage & Light Client Modes**:
   - Default pruned state with crash-safe atomic checkpoints, scheduled compact lookback storage (`past.redb` v2, automatically migrating legacy v1 stores and pruning each coinbase lock tier and UTXO trim denomination immediately upon maturity), and batched `redb` compaction.
-  - `--compact`: low-storage full node preset keeping only the active live EVM/UTXO/ETX state tries (single compacted checkpoint), scheduled lookbacks, and the last 1,000 canonical blocks (~3–5 GB flat forever) with full local wallet/dApp RPC.
+  - `--compact` keeps the active EVM/UTXO/ETX state, a compacted checkpoint, scheduled lookbacks and the most recent 1,000 canonical blocks for local wallet and dApp RPC. Storage varies with state and block sizes.
   - `--compact-miner`: low-storage standalone full-block mining preset keeping only the active live EVM/UTXO/ETX state tries (aggressively compacted, single checkpoint) and recent canonical blocks (default 256), with lock-free `past.redb` lockup/trim reads.
   - `quai-node light`: Helios-style trustless light client — header-only P2P sync (`WorkObjectHeaderView` + PoW/PoEM verification, bounded recent header window) with cryptographic MPT proof verification (`quai_getProof`, `eth_getProof`, `keccak(code)`, verified `quai_call`, and verified receipts/txs) over an untrusted `--upstream-rpc`.
   - `--archive`: per-height state version persistence for historical RPC queries.
@@ -72,9 +72,9 @@ The main node binary is `target/release/quai-node`.
 
 Supported `--network` values: `colosseum` (default), `garden`, `orchard`, `lighthouse`, `local`.
 
-### Run a Compact Standalone Mining Node (Live Tries Only + Full Blocks)
+### Run a compact mining node
 
-Keeps only the active live EVM/UTXO/ETX state tries (no historical tries, compacted frequently) and the last 256 canonical blocks (~13 MB), while executing and mining 100% consensus-valid full blocks and workshares with built-in Stratum v1:
+`--compact-miner` enables stateful mining and keeps 256 recent canonical blocks by default. `--compact` keeps 1,000 and requires a separate mining option such as `--stratum`. Both use the same execution and share validation rules. Replace the example coinbase with your own address. This example listens on loopback.
 
 ```sh
 ./target/release/quai-node run \
@@ -84,11 +84,13 @@ Keeps only the active live EVM/UTXO/ETX state tries (no historical tries, compac
   --coinbase 0x0000000000000000000000000000000000000001 \
   --miner-extra "quai-rust" \
   --stratum \
-  --stratum-sha-addr 0.0.0.0:3333 \
-  --stratum-scrypt-addr 0.0.0.0:3334 \
-  --stratum-kawpow-addr 0.0.0.0:3335 \
-  --stratum-api-addr 0.0.0.0:3336
+  --stratum-sha-addr 127.0.0.1:3333 \
+  --stratum-scrypt-addr 127.0.0.1:3334 \
+  --stratum-kawpow-addr 127.0.0.1:3335 \
+  --stratum-api-addr 127.0.0.1:3336
 ```
+
+Public AuxPoW jobs require a signed template for the requested algorithm. Keep gossip enabled or supply templates via `quai_submitAuxTemplate`. The node waits when the proposed job is more than five heights behind the reported peer head. An authenticated rig can stay connected while it waits. Unsigned test templates are confined to `local`.
 
 ### Run a Trustless Light Client & Zero-Storage Mining Node
 
@@ -124,6 +126,27 @@ Default Stratum ports when `--stratum` is enabled:
 - **Pool Dashboard HTTP / WebSocket API**: `0.0.0.0:3336` (`/health`, `/api/stats`, `/api/miners`, `/api/blocks`, `/api/payments`, `/api/pool/{stats,blocks,shares,workers}`, `/api/miner/{address}/{stats,workers}`, `/api/node/info`, `WS /api/ws`)
 
 Set any `--stratum-*-addr off` to disable an individual listener.
+
+### Diagnose stale or rejected shares
+
+Compare two samples over the same mining interval. These queries select aggregate counters without addresses, worker names or credentials. Only the built-in Stratum server counts its own submissions. An external pool can reject a share before it reaches this node.
+
+```sh
+curl -fsS http://127.0.0.1:3336/api/node/info | jq '{blockHeight, peerCount, work}'
+curl -fsS http://127.0.0.1:3336/api/pool/stats | jq '{uptime, validShares, staleShares, invalidShares, rejectionReasons, algorithms}'
+```
+
+Check `work.withinHeadWindow`, then the algorithm's `templateAvailable` and `signedAt` (Unix seconds). `work.workshareGossip` counts local publish requests queued by libp2p and failures. A pool share may meet only the worker's assigned target. Neither a pool acceptance nor a queued publish guarantees inclusion.
+
+| Stratum code | Counter | What to check |
+| --- | --- | --- |
+| 21 | `unknownJob` | The ID must belong to this session. The last 16 delivered jobs are retained per worker. |
+| 21 | `outsideHeadWindow` | Compare the job's Quai height with the node's current head. Check sync lag and job delivery delay. |
+| 22 | `duplicate` | The same reconstructed proof has already been submitted in this session. |
+| 23 | `lowDifficulty` | Match the submission to the target issued with that job, including across difficulty changes. |
+| 20 | `malformed`, `invalidProof`, `internal` | Check the submitted fields, proof and node log respectively. |
+
+The first two counters contribute to `staleShares`. The others contribute to `invalidShares`. For direct template RPC use `rules: ["sha256d"]`, `rules: ["scrypt"]` or `rules: ["kawpow"]` and the `coinbase` field.
 
 ### RPC Transport Security & IPC
 
@@ -231,6 +254,9 @@ cargo test --locked -p quai-network --features native-transport
 # End-to-end light client (MPT proof + fraud rejection), compact stateful block builder,
 # stateless workshare miner, builder relay, Stratum v1, dashboard, IPC, and RPC security tests
 cargo test --locked -p quai-node --test light_and_mining --test stratum_mining
+
+# Offline head handoff, compact reorgs, Stratum jobs and recorded mainnet proofs
+cargo test --release --locked -p quai-node --lib --test tip --test stratum_mining
 
 # Verify 175/175 go-quai RPC parity table consistency
 python3 scripts/render_rpc_parity.py --check

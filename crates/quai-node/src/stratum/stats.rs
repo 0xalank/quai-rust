@@ -29,6 +29,7 @@ pub struct AlgoStats {
     pub blocks_found: u64,
     pub workshares_found: u64,
     pub difficulty: f64,
+    pub rejection_reasons: BTreeMap<Rejection, u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -77,6 +78,22 @@ pub struct BlockFound {
     pub timestamp: u64,
 }
 
+/// Bounded diagnostic labels. No submit parameters or peer identifiers.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Rejection {
+    // Compatibility with callers recording just the two legacy flags.
+    Stale,
+    Invalid,
+    UnknownJob,
+    OutsideHeadWindow,
+    Duplicate,
+    LowDifficulty,
+    Malformed,
+    InvalidProof,
+    Internal,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRecord {
@@ -86,6 +103,8 @@ pub struct ShareRecord {
     pub difficulty: f64,
     pub valid: bool,
     pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<Rejection>,
     pub is_workshare: bool,
     pub is_block: bool,
     pub timestamp: u64,
@@ -106,6 +125,7 @@ pub struct PoolOverview {
     pub blocks_found: u64,
     pub workshares_found: u64,
     pub algorithms: BTreeMap<String, AlgoStats>,
+    pub rejection_reasons: BTreeMap<Rejection, u64>,
 }
 
 struct WorkerInternal {
@@ -124,6 +144,7 @@ struct Inner {
     total_valid: u64,
     total_invalid: u64,
     total_stale: u64,
+    rejection_reasons: BTreeMap<Rejection, u64>,
     total_blocks: u64,
     total_workshares: u64,
 }
@@ -133,11 +154,11 @@ pub struct PoolStats {
     inner: RwLock<Inner>,
 }
 
-fn hashes_per_diff(algo: &str) -> f64 {
+pub(super) fn hashes_per_diff(algo: &str) -> f64 {
     match algo {
-        "sha256" => 4_294_967_296.0, // 2^32
-        "scrypt" => 65_536.0,        // 2^16
-        "kawpow" => 16_843_009.0,    // ~2^32 / 255
+        "sha256" => 4_294_967_296.0,       // 2^32
+        "scrypt" => 65_536.0,              // 2^16
+        "kawpow" => 2f64.powi(40) / 255.0, // 2^256 / (0xff << 216)
         _ => 4_294_967_296.0,
     }
 }
@@ -162,6 +183,7 @@ impl PoolStats {
                     blocks_found: 0,
                     workshares_found: 0,
                     difficulty: 0.0,
+                    rejection_reasons: BTreeMap::new(),
                 },
             );
         }
@@ -176,6 +198,7 @@ impl PoolStats {
                 total_valid: 0,
                 total_invalid: 0,
                 total_stale: 0,
+                rejection_reasons: BTreeMap::new(),
                 total_blocks: 0,
                 total_workshares: 0,
             }),
@@ -299,9 +322,48 @@ impl PoolStats {
         is_block: bool,
         block_hash: Option<(String, u64)>,
     ) {
+        let rejection = if valid {
+            None
+        } else if stale {
+            Some(Rejection::Stale)
+        } else {
+            Some(Rejection::Invalid)
+        };
+        self.record_outcome(
+            address,
+            worker_name,
+            algo,
+            difficulty,
+            rejection,
+            is_workshare,
+            is_block,
+            block_hash,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_outcome(
+        &self,
+        address: &str,
+        worker_name: &str,
+        algo: &str,
+        difficulty: f64,
+        rejection: Option<Rejection>,
+        is_workshare: bool,
+        is_block: bool,
+        block_hash: Option<(String, u64)>,
+    ) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let now_inst = Instant::now();
         let now_ts = unix_now();
+        let valid = rejection.is_none();
+        let stale = matches!(
+            rejection,
+            Some(Rejection::UnknownJob | Rejection::OutsideHeadWindow | Rejection::Stale)
+        );
+        if let Some(reason) = rejection {
+            *inner.rejection_reasons.entry(reason).or_default() += 1;
+        }
         if valid {
             inner.total_valid += 1;
         } else if stale {
@@ -316,6 +378,9 @@ impl PoolStats {
             inner.total_blocks += 1;
         }
         if let Some(a) = inner.algos.get_mut(algo) {
+            if let Some(reason) = rejection {
+                *a.rejection_reasons.entry(reason).or_default() += 1;
+            }
             if valid {
                 a.valid_shares += 1;
             } else if stale {
@@ -332,7 +397,8 @@ impl PoolStats {
         }
         let key = worker_key(address, worker_name, algo);
         if let Some(w) = inner.workers.get_mut(&key) {
-            w.stats.difficulty = difficulty;
+            // This can be a delayed submission for an older difficulty.
+            // Only a delivered job changes the worker's current difficulty.
             if valid {
                 w.stats.valid_shares += 1;
                 w.stats.last_share_at = now_ts;
@@ -365,6 +431,7 @@ impl PoolStats {
             difficulty,
             valid,
             stale,
+            rejection,
             is_workshare,
             is_block,
             timestamp: now_ts,
@@ -431,6 +498,7 @@ impl PoolStats {
             blocks_found: inner.total_blocks,
             workshares_found: inner.total_workshares,
             algorithms: algos,
+            rejection_reasons: inner.rejection_reasons.clone(),
         }
     }
 

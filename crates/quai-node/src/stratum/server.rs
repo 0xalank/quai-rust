@@ -2,8 +2,9 @@
 //! Scrypt, and KAWPOW with VarDiff, password options, PROXY protocol v1/v2,
 //! duplicate share detection, and live `Miner` workshare/block submission
 //! (`go-quai/stratum/server.go`, `go-quai/stratum/kawpow.go`).
-use super::stats::PoolStats;
+use super::stats::{PoolStats, Rejection};
 use crate::log::Log;
+use crate::miner::worker::DonorResult;
 use crate::miner::{
     auxpow::{
         build_donor_header, extract_coinb1_coinb2, hex_plain, kawpow_seed_hash, target_to_hex,
@@ -12,10 +13,12 @@ use crate::miner::{
     Miner,
 };
 use crypto_bigint::{Encoding as _, U256, U512};
+use futures_util::{stream, StreamExt};
 use quai_consensus::{
     auxiliary::{coinbase, Auxiliary},
-    donor, share_rules, validation,
+    share_rules, validation,
 };
+use quai_network::public::validate::MAX_WORKSHARE_DISTANCE;
 use quai_primitives::{encode_hex, transaction::Address, work::WorkObject, Hash};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{broadcast, mpsc, Semaphore};
 
 /// BIP 310 ASICBoost version rolling mask (SHA-256 only).
 pub const VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
@@ -48,6 +51,9 @@ const VARDIFF_DECAY_OTHER: f64 = 0.5;
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_JOBS_PER_SESSION: usize = 16;
 const MAX_DUP_SHARES_PER_SESSION: usize = 4096;
+// A template may involve full state execution. Bound concurrent builds even
+// when many workers authorize during the same head change.
+const MAX_JOB_BUILDS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Algo {
@@ -81,34 +87,37 @@ impl Algo {
     }
     /// Compute the 256-bit share target corresponding to Stratum `difficulty`.
     pub fn diff_to_target(self, diff: f64) -> U256 {
-        let diff = if !diff.is_finite() || diff <= 0.0 {
-            1e-9
-        } else {
-            diff
-        };
+        if !diff.is_finite() || diff <= 0.0 {
+            return U256::ZERO;
+        }
         // Diff-1 targets matching go-quai:
         // SHA256: 0x00000000ffff0000... (approx 2^224)
         // Scrypt: 0x0000ffff0000...     (approx 2^240)
-        // KAWPOW: 0x00000000ff000000... (2^224 * 255)
+        // KAWPOW: 0x00000000ff000000... (2^216 * 255)
         let diff1_u512: U512 = match self {
             Self::Sha256 => U512::from_u64(0xffff).shl_vartime(208),
             Self::Scrypt => U512::from_u64(0xffff).shl_vartime(224),
-            Self::Kawpow => U512::from_u64(0xff).shl_vartime(224),
+            Self::Kawpow => U512::from_u64(0xff).shl_vartime(216),
         };
-        // Scale by 10^9 so fractional difficulties (e.g. KAWPOW 0.1 or test 1e-6) stay exact.
-        const SCALE: f64 = 1_000_000_000.0;
-        let scaled = (diff * SCALE).round();
-        if scaled <= 1.0 {
+        // Divide by the exact binary difficulty sent to the worker. Decimal
+        // rounding made small nonzero targets collapse into unconditional
+        // acceptance. The smallest diff-1 constant here has 224 bits.
+        let bits = diff.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 - 52;
+        if exponent < -100 {
             return U256::MAX;
         }
-        let denom = if scaled >= u128::MAX as f64 {
-            U512::from_u128(u128::MAX)
+        if exponent > 256 {
+            return U256::ZERO;
+        }
+        let mantissa = U512::from_u64((bits & ((1u64 << 52) - 1)) | (1u64 << 52));
+        let q = if exponent < 0 {
+            diff1_u512
+                .shl_vartime(exponent.unsigned_abs() as usize)
+                .wrapping_div(&mantissa)
         } else {
-            U512::from_u128(scaled as u128)
+            diff1_u512.wrapping_div(&mantissa.shl_vartime(exponent as usize))
         };
-        let q = diff1_u512
-            .wrapping_mul(&U512::from_u64(SCALE as u64))
-            .wrapping_div(&denom);
         if q.bits_vartime() > 256 {
             U256::MAX
         } else {
@@ -162,6 +171,13 @@ impl Default for StratumConfig {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct JobKey {
+    algo: Algo,
+    coinbase: Address,
+    lock: Option<u8>,
+}
+
 #[derive(Clone)]
 struct StratumJob {
     id: String,
@@ -181,14 +197,21 @@ struct StratumJob {
     kawpow_seal: Hash,
     /// KAWPOW reversed seal hash hex (what miners submit as `headerHash`).
     kawpow_seal_rev_hex: String,
-    /// Workshare target for the job (so we know whether to record/submit).
-    _quai_height: u64,
+    kawpow_seed_hex: String,
+    quai_seal: Hash,
+    quai_height: u64,
+    parent: Hash,
+    signed: u32,
+    network_difficulty: f64,
+    network_target: U256,
+    share_target: U256,
+    /// Exact bytes that produced the notify, shared by workers on one payout.
+    pending: Arc<[u8]>,
     /// Target difficulty in effect when job was dispatched.
     share_difficulty: f64,
 }
 
 struct Session {
-    id: u64,
     algo: Algo,
     remote_addr: String,
     extranonce1: Vec<u8>,
@@ -204,16 +227,20 @@ struct Session {
     vardiff_enabled: bool,
     vardiff: f64,
     last_sent_diff: f64,
-    vardiff_shares: VecDeque<Instant>,
+    vardiff_shares: VecDeque<(Instant, f64)>,
     vardiff_total_shares: u64,
     last_share_time: Instant,
     last_vardiff_retarget: Instant,
     last_job_sent: Instant,
+    waiting_for_work: bool,
+    disconnect: Arc<tokio::sync::Notify>,
     job_frequency: Duration,
     skip_quai_updates: bool,
     skip_counter: u64,
     lockup_byte: Option<u8>,
-    parent_update_only: bool,
+    parent_update: bool,
+    custom_frequency: bool,
+    request_id: u64,
     jobs: HashMap<String, StratumJob>,
     job_order: VecDeque<String>,
     submitted_shares: HashSet<Hash>,
@@ -236,7 +263,6 @@ impl Session {
         let (init_diff, _) = algo.vardiff_defaults();
         let now = Instant::now();
         Self {
-            id,
             algo,
             remote_addr,
             extranonce1,
@@ -257,11 +283,15 @@ impl Session {
             last_share_time: now,
             last_vardiff_retarget: now,
             last_job_sent: now - Duration::from_secs(60),
+            waiting_for_work: true,
+            disconnect: Arc::new(tokio::sync::Notify::new()),
             job_frequency: Duration::from_secs(5),
             skip_quai_updates: false,
             skip_counter: 0,
             lockup_byte: None,
-            parent_update_only: false,
+            parent_update: true,
+            custom_frequency: false,
+            request_id: 0,
             jobs: HashMap::new(),
             job_order: VecDeque::new(),
             submitted_shares: HashSet::new(),
@@ -280,10 +310,40 @@ impl Session {
         self.algo.vardiff_defaults().0
     }
 
+    fn assigned_target(&self, job: &StratumJob) -> (f64, U256) {
+        // Respect an explicit worker setting. Automatic difficulty may never
+        // ask for more work than a network share; without VarDiff use the
+        // exact network target, avoiding a float round trip.
+        if let Some(diff) = self.miner_difficulty {
+            return (diff, self.algo.diff_to_target(diff));
+        }
+        if self.vardiff_enabled && self.vardiff < job.network_difficulty {
+            return (
+                self.vardiff,
+                self.algo
+                    .diff_to_target(self.vardiff)
+                    .max(job.network_target),
+            );
+        }
+        (job.network_difficulty, job.network_target)
+    }
+
     fn send_json(&self, v: Value) {
         let mut line = v.to_string();
         line.push('\n');
         let _ = self.out.try_send(line);
+    }
+
+    fn job_key(&self) -> JobKey {
+        JobKey {
+            algo: self.algo,
+            coinbase: self.coinbase,
+            lock: self.lockup_byte,
+        }
+    }
+
+    fn last_job(&self) -> Option<&StratumJob> {
+        self.job_order.back().and_then(|id| self.jobs.get(id))
     }
 
     fn note_job(&mut self, job: StratumJob) {
@@ -311,11 +371,11 @@ impl Session {
         true
     }
 
-    fn maybe_adjust_vardiff(&mut self, now: Instant) -> bool {
+    fn maybe_adjust_vardiff(&mut self, now: Instant, difficulty: f64) -> bool {
         if !self.vardiff_enabled || self.miner_difficulty.is_some() {
             return false;
         }
-        self.vardiff_shares.push_back(now);
+        self.vardiff_shares.push_back((now, difficulty));
         while self.vardiff_shares.len() > VARDIFF_WINDOW {
             self.vardiff_shares.pop_front();
         }
@@ -328,13 +388,17 @@ impl Session {
         if !should_adjust || self.vardiff_shares.len() < 2 {
             return false;
         }
-        let oldest = self.vardiff_shares.front().copied().unwrap_or(now);
+        let Some(&(oldest, _)) = self.vardiff_shares.front() else {
+            return false;
+        };
         let elapsed = now.saturating_duration_since(oldest).as_secs_f64();
-        let avg = elapsed / (self.vardiff_shares.len() - 1) as f64;
-        if avg <= 0.0 {
+        if elapsed <= 0.0 {
             return false;
         }
-        let ratio = (VARDIFF_TARGET_SECS / avg).clamp(0.25, 4.0);
+        // Only count the work after the first timestamp. A delayed share
+        // contributes the difficulty it actually solved, even across retargets.
+        let work: f64 = self.vardiff_shares.iter().skip(1).map(|(_, d)| d).sum();
+        let ratio = (VARDIFF_TARGET_SECS * work / elapsed / self.vardiff).clamp(0.25, 4.0);
         if (ratio - 1.0).abs() < 0.15 {
             return false;
         }
@@ -375,6 +439,7 @@ pub struct StratumServer {
     next_job_id: AtomicU64,
     last_kawpow_epoch: AtomicU64,
     conn_permits: Arc<Semaphore>,
+    build_permits: Arc<Semaphore>,
     stop: Arc<AtomicBool>,
     log: Log,
 }
@@ -397,6 +462,7 @@ impl StratumServer {
             next_job_id: AtomicU64::new(1),
             last_kawpow_epoch: AtomicU64::new(u64::MAX),
             conn_permits: Arc::new(Semaphore::new(max_conns)),
+            build_permits: Arc::new(Semaphore::new(MAX_JOB_BUILDS)),
             stop,
             log,
         })
@@ -534,7 +600,12 @@ impl StratumServer {
             .unwrap_or_else(|e| e.into_inner())
             .insert(sid, sess.clone());
 
-        let writer = tokio::spawn(async move {
+        let disconnect = sess
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disconnect
+            .clone();
+        let mut writer = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 if write_half.write_all(line.as_bytes()).await.is_err() {
                     break;
@@ -546,11 +617,14 @@ impl StratumServer {
         let mut line = Vec::with_capacity(512);
         while !self.stop.load(Ordering::Relaxed) {
             line.clear();
-            let read_res = tokio::time::timeout(
-                Duration::from_secs(30),
-                read_bounded_line(&mut reader, &mut line, max_len),
-            )
-            .await;
+            let read_res = tokio::select! {
+                _ = disconnect.notified() => break,
+                _ = &mut writer => break,
+                read = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    read_bounded_line(&mut reader, &mut line, max_len),
+                ) => read,
+            };
             match read_res {
                 Ok(Ok(0)) => break, // EOF
                 Ok(Ok(_)) => {
@@ -718,15 +792,34 @@ impl StratumServer {
                 .as_deref()
                 .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
             if !valid {
-                sess.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .send_json(json!({"id": id, "result": false, "error": [24, "Invalid auth token", null]}));
+                sess.lock().unwrap_or_else(|e| e.into_inner()).send_json(
+                    json!({"id": id, "result": false, "error": [24, "Invalid auth token", null]}),
+                );
                 return;
             }
         }
 
         let (algo, remote, diff) = {
             let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
+            if s.authorized {
+                self.stats
+                    .worker_disconnected(&s.user, &s.worker_name, s.algo.as_str());
+                s.jobs.clear();
+                s.job_order.clear();
+                s.last_sent_diff = 0.0;
+                s.waiting_for_work = true;
+                s.miner_difficulty = None;
+                s.vardiff_enabled = self.config.vardiff_enabled;
+                s.vardiff = s.algo.vardiff_defaults().0;
+                s.vardiff_total_shares = 0;
+                s.job_frequency = Duration::from_secs(5);
+                s.custom_frequency = false;
+                s.skip_quai_updates = false;
+                s.skip_counter = 0;
+                s.lockup_byte = None;
+                s.parent_update = true;
+                s.request_id = s.request_id.wrapping_add(1);
+            }
             s.authorized = true;
             s.user = parsed.address_hex.clone();
             s.coinbase = parsed.coinbase;
@@ -737,6 +830,7 @@ impl StratumServer {
             }
             if let Some(freq) = parsed.frequency {
                 s.job_frequency = freq;
+                s.custom_frequency = true;
             }
             if let Some(skip) = parsed.skip {
                 s.skip_quai_updates = skip;
@@ -745,7 +839,7 @@ impl StratumServer {
                 s.lockup_byte = Some(lock);
             }
             if let Some(pu) = parsed.parent_update {
-                s.parent_update_only = pu;
+                s.parent_update = pu;
             }
             s.send_json(json!({"id": id, "result": true, "error": null}));
             (s.algo, s.remote_addr.clone(), s.current_difficulty())
@@ -759,7 +853,7 @@ impl StratumServer {
             &remote,
         );
         // Dispatch the initial job immediately after authorization
-        self.send_job_to_session(sess, true).await;
+        self.send_jobs([sess.clone()]).await;
     }
 
     async fn on_submit(&self, sess: &Arc<Mutex<Session>>, id: Value, params: &[Value]) {
@@ -784,155 +878,115 @@ impl StratumServer {
             );
             return;
         }
-        let Some(job) = job_opt else {
-            self.stats.record_share(
+        let diff = job_opt.as_ref().map_or(0.0, |job| job.share_difficulty);
+        let reject = |reason: Rejection, code: u32, message: &str| {
+            self.stats.record_outcome(
                 &user,
                 &worker_name,
                 algo.as_str(),
-                0.0,
-                false,
-                true,
+                diff,
+                Some(reason),
                 false,
                 false,
                 None,
             );
-            sess.lock().unwrap_or_else(|e| e.into_inner()).send_json(
-                json!({"id": id, "result": false, "error": [21, "Job not found", null]}),
-            );
+            sess.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_json(json!({"id": id, "result": false, "error": [code, message, null]}));
+        };
+        let Some(job) = job_opt else {
+            reject(Rejection::UnknownJob, 21, "Job not found");
             return;
         };
-
-        // Dedup key over submitted share tuple
-        let dup_key =
-            quai_primitives::transaction::keccak(format!("{}:{:?}", job.id, params).as_bytes());
-        let is_new = sess
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .note_share_key(dup_key);
-        if !is_new {
-            self.stats.record_share(
-                &user,
-                &worker_name,
-                algo.as_str(),
-                job.share_difficulty,
-                false,
-                false,
-                false,
-                false,
-                None,
-            );
-            sess.lock().unwrap_or_else(|e| e.into_inner()).send_json(
-                json!({"id": id, "result": false, "error": [22, "Duplicate share", null]}),
+        // A recently replaced job can still earn an uncle/workshare. Only
+        // expire it once it is outside the same window used by gossip.
+        if job.quai_height.abs_diff(self.miner.view().head()) > MAX_WORKSHARE_DISTANCE {
+            reject(
+                Rejection::OutsideHeadWindow,
+                21,
+                "Job outside workshare height window",
             );
             return;
         }
-
-        let verify_res = match algo {
-            Algo::Sha256 | Algo::Scrypt => {
-                self.verify_sha_scrypt_submit(&job, &en1, vr, vmask, params)
-            }
-            Algo::Kawpow => self.verify_kawpow_submit(&job, params),
+        let raw = match algo {
+            Algo::Sha256 | Algo::Scrypt => Self::rebuild_sha_scrypt(&job, &en1, vr, vmask, params),
+            Algo::Kawpow => Self::rebuild_kawpow(&job, params),
         };
-
-        match verify_res {
-            Ok((pow_hash, raw_donor_block)) => {
-                let share_target = algo.diff_to_target(job.share_difficulty);
-                let pow_int = U256::from_be_bytes(pow_hash);
-                if pow_int > share_target {
-                    self.stats.record_share(
-                        &user,
-                        &worker_name,
-                        algo.as_str(),
-                        job.share_difficulty,
-                        false,
-                        false,
-                        false,
-                        false,
-                        None,
-                    );
-                    sess.lock().unwrap_or_else(|e| e.into_inner()).send_json(
-                        json!({"id": id, "result": false, "error": [23, "Low difficulty share", null]}),
-                    );
-                    return;
-                }
-
-                // Attempt submission to Miner to see if it meets Quai workshare / block target
-                let miner = self.miner.clone();
-                let pow_id = algo.pow_id();
-                let broadcast_subshares = self.config.subshares && algo == Algo::Kawpow;
-                let submit_outcome = tokio::task::spawn_blocking(move || {
-                    miner.submit_block_with_options(&raw_donor_block, pow_id, broadcast_subshares)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok);
-
-                let (is_ws, is_block, block_info) = match submit_outcome {
-                    Some(out) => (
-                        out.status >= 1,
-                        out.status == 2,
-                        Some((encode_hex(&out.hash), out.number)),
-                    ),
-                    None => (false, false, None),
-                };
-
-                self.stats.record_share(
-                    &user,
-                    &worker_name,
-                    algo.as_str(),
-                    job.share_difficulty,
-                    true,
-                    false,
-                    is_ws,
-                    is_block,
-                    block_info,
-                );
-
-                let (retargeted, new_diff) = {
-                    let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = Instant::now();
-                    s.last_share_time = now;
-                    s.send_json(json!({"id": id, "result": true, "error": null}));
-                    let changed = s.maybe_adjust_vardiff(now);
-                    (changed, s.current_difficulty())
-                };
-                if retargeted {
-                    self.stats.update_worker_difficulty(
-                        &user,
-                        &worker_name,
-                        algo.as_str(),
-                        new_diff,
-                    );
-                    self.send_job_to_session(sess, false).await;
-                }
-            }
+        let raw = match raw {
+            Ok(raw) => raw,
             Err(msg) => {
-                self.stats.record_share(
-                    &user,
-                    &worker_name,
-                    algo.as_str(),
-                    job.share_difficulty,
-                    false,
-                    false,
-                    false,
-                    false,
-                    None,
-                );
-                sess.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .send_json(json!({"id": id, "result": false, "error": [20, msg, null]}));
+                reject(Rejection::Malformed, 20, &msg);
+                return;
             }
+        };
+        // Compare reconstructed bytes, independent of worker spelling, job ID,
+        // hex case or leading zeroes in a rolling field.
+        let key = quai_primitives::transaction::keccak(&raw);
+        if !sess
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_share_key(key)
+        {
+            reject(Rejection::Duplicate, 22, "Duplicate share");
+            return;
+        }
+
+        let miner = self.miner.clone();
+        let broadcast = self.config.subshares && algo == Algo::Kawpow;
+        let target = job.share_target;
+        let result = tokio::task::spawn_blocking(move || {
+            miner.submit_stratum(&raw, algo.pow_id(), &job.pending, target, broadcast)
+        })
+        .await;
+        let (is_ws, is_block, block_info) = match result {
+            Ok(Ok(DonorResult::Qualified(out))) => (
+                out.status >= 1,
+                out.status == 2,
+                Some((encode_hex(&out.hash), out.number)),
+            ),
+            Ok(Ok(DonorResult::PoolOnly)) => (false, false, None),
+            Ok(Ok(DonorResult::LowDifficulty)) => {
+                reject(Rejection::LowDifficulty, 23, "Low difficulty share");
+                return;
+            }
+            Ok(Err(msg)) => {
+                reject(Rejection::InvalidProof, 20, &msg);
+                return;
+            }
+            Err(_) => {
+                reject(Rejection::Internal, 20, "Share verification unavailable");
+                return;
+            }
+        };
+        self.stats.record_outcome(
+            &user,
+            &worker_name,
+            algo.as_str(),
+            diff,
+            None,
+            is_ws,
+            is_block,
+            block_info,
+        );
+        let retargeted = {
+            let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            s.last_share_time = now;
+            s.send_json(json!({"id": id, "result": true, "error": null}));
+            s.maybe_adjust_vardiff(now, diff)
+        };
+        if retargeted {
+            self.send_jobs([sess.clone()]).await;
         }
     }
 
-    fn verify_sha_scrypt_submit(
-        &self,
+    fn rebuild_sha_scrypt(
         job: &StratumJob,
         en1: &[u8],
         version_rolling: bool,
         version_mask: u32,
         params: &[Value],
-    ) -> Result<(Hash, Vec<u8>), String> {
+    ) -> Result<Vec<u8>, String> {
         let ex2_hex = params
             .get(2)
             .and_then(Value::as_str)
@@ -987,24 +1041,14 @@ impl StratumServer {
             job.donor_height,
             [0u8; 32],
         );
-        let pow_hash = match job.algo {
-            Algo::Sha256 => donor::sha256d(&header).map_err(|e| e.to_string())?,
-            Algo::Scrypt => donor::scrypt(&header).map_err(|e| e.to_string())?,
-            Algo::Kawpow => return Err("unexpected algo".into()),
-        };
-
         let mut raw_block = Vec::with_capacity(header.len() + 1 + coinbase_tx.len());
         raw_block.extend_from_slice(&header);
         raw_block.push(1); // 1 transaction (coinbase)
         raw_block.extend_from_slice(&coinbase_tx);
-        Ok((pow_hash, raw_block))
+        Ok(raw_block)
     }
 
-    fn verify_kawpow_submit(
-        &self,
-        job: &StratumJob,
-        params: &[Value],
-    ) -> Result<(Hash, Vec<u8>), String> {
+    fn rebuild_kawpow(job: &StratumJob, params: &[Value]) -> Result<Vec<u8>, String> {
         let nonce_hex = params
             .get(2)
             .and_then(Value::as_str)
@@ -1054,41 +1098,83 @@ impl StratumServer {
         if actual_seal != job.kawpow_seal {
             return Err("reconstructed KAWPOW seal hash mismatch".into());
         }
-        let pow_hash = self.miner.compute_aux_pow_hash(POW_KAWPOW, &header_120)?;
 
         let mut raw_block = Vec::with_capacity(header_120.len() + 1 + job.coinbase_tx.len());
         raw_block.extend_from_slice(&header_120);
         raw_block.push(1);
         raw_block.extend_from_slice(&job.coinbase_tx);
-        Ok((pow_hash, raw_block))
+        Ok(raw_block)
     }
 
-    async fn send_job_to_session(&self, sess: &Arc<Mutex<Session>>, clean: bool) {
-        let (algo, coinbase, lock, diff, last_sent_diff) = {
-            let s = sess.lock().unwrap_or_else(|e| e.into_inner());
-            if !s.authorized {
-                return;
+    async fn send_jobs(&self, sessions: impl IntoIterator<Item = Arc<Mutex<Session>>>) {
+        let mut groups: HashMap<JobKey, Vec<_>> = HashMap::new();
+        for sess in sessions {
+            let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.authorized || s.out.is_closed() {
+                continue;
             }
-            (
-                s.algo,
-                s.coinbase,
-                s.lockup_byte,
-                s.current_difficulty(),
-                s.last_sent_diff,
-            )
-        };
+            s.request_id = s.request_id.wrapping_add(1);
+            groups
+                .entry(s.job_key())
+                .or_default()
+                .push((sess.clone(), s.request_id));
+        }
+        stream::iter(groups)
+            .for_each_concurrent(MAX_JOB_BUILDS, |(key, workers)| async move {
+                let job = self.prepare_job(key).await;
+                for (sess, ticket) in workers {
+                    let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
+                    // A later request (including reauthorization or a retarget)
+                    // takes precedence even if its build completed first.
+                    if s.authorized && s.request_id == ticket && s.job_key() == key {
+                        if let Some(job) = &job {
+                            self.dispatch_job(&mut s, job);
+                        } else {
+                            s.waiting_for_work = true;
+                        }
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn prepare_job(&self, key: JobKey) -> Option<StratumJob> {
+        let permit = self.build_permits.clone().acquire_owned().await.ok()?;
         let miner = self.miner.clone();
         let tag = self.config.pool_tag.clone();
-        let wo_res = tokio::task::spawn_blocking(move || {
-            miner.generate_pending_header(algo.pow_id(), Some(coinbase), tag.as_bytes(), lock)
+        let JobKey {
+            algo,
+            coinbase,
+            lock,
+        } = key;
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (wo, bytes) =
+                miner.prepare_pending(algo.pow_id(), Some(coinbase), tag.as_bytes(), lock)?;
+            Self::build_stratum_job(&wo, bytes, algo, miner.aux_schedule())
         })
         .await;
-        let Ok(Ok(wo)) = wo_res else {
-            return;
+        let job = match result {
+            Ok(Ok(job)) => job,
+            Ok(Err(reason)) => {
+                self.log.debug(&format!(
+                    "stratum {} job unavailable: {reason}",
+                    algo.as_str()
+                ));
+                return None;
+            }
+            Err(_) => {
+                self.log.warn("stratum job builder stopped unexpectedly");
+                return None;
+            }
         };
-        let Ok(job) = self.build_stratum_job(&wo, algo, diff) else {
-            return;
-        };
+        if self.miner.current_head() != job.quai_height.checked_sub(1).map(|h| (h, job.parent))
+            || self
+                .miner
+                .template_superseded(job.algo.pow_id(), job.signed)
+        {
+            return None;
+        }
         // Pre-warm the KawPoW verification light cache on the first job of each
         // epoch (7500 donor blocks) so the first GPU share verifies immediately.
         if algo == Algo::Kawpow {
@@ -1101,24 +1187,50 @@ impl StratumServer {
                 });
             }
         }
-        let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
-        let diff_changed = (diff - last_sent_diff).abs() > f64::EPSILON || last_sent_diff == 0.0;
+        Some(job)
+    }
+
+    fn dispatch_job(&self, s: &mut Session, prepared: &StratumJob) {
+        let mut job = prepared.clone();
+        let algo = job.algo;
+        let (diff, target) = s.assigned_target(&job);
+        let diff_changed =
+            diff != s.last_sent_diff || s.last_job().is_some_and(|old| old.share_target != target);
+        let clean = s
+            .last_job()
+            .is_none_or(|prev| prev.prev_hash_le != job.prev_hash_le || prev.parent != job.parent);
+        // Coalesced wakeups and periodic refreshes can produce identical work.
+        if !diff_changed
+            && !clean
+            && s.last_job()
+                .is_some_and(|prev| prev.quai_seal == job.quai_seal && prev.signed == job.signed)
+        {
+            s.waiting_for_work = false;
+            return;
+        }
+        job.id = format!("{:x}", self.next_job_id.fetch_add(1, Ordering::Relaxed));
+        job.share_difficulty = diff;
+        job.share_target = target;
+        let mut lines = String::new();
+        let mut queue = |v: Value| {
+            lines.push_str(&v.to_string());
+            lines.push('\n');
+        };
         match algo {
             Algo::Sha256 | Algo::Scrypt => {
                 if diff_changed {
-                    s.send_json(json!({
+                    queue(json!({
                         "id": null,
                         "method": "mining.set_difficulty",
                         "params": [diff]
                     }));
-                    s.last_sent_diff = diff;
                 }
                 let mut coinb2_padded = Vec::with_capacity(4 + job.coinb2_raw.len());
                 coinb2_padded.extend_from_slice(&[0u8; 4]);
                 coinb2_padded.extend_from_slice(&job.coinb2_raw);
                 let branch_hex: Vec<String> =
                     job.merkle_branch.iter().map(|b| hex_plain(b)).collect();
-                s.send_json(json!({
+                queue(json!({
                     "id": null,
                     "method": "mining.notify",
                     "params": [
@@ -1135,23 +1247,21 @@ impl StratumServer {
                 }));
             }
             Algo::Kawpow => {
-                let target_hex = target_to_hex(algo.diff_to_target(diff));
+                let target_hex = target_to_hex(target);
                 if diff_changed {
-                    s.send_json(json!({
+                    queue(json!({
                         "id": null,
                         "method": "mining.set_target",
                         "params": [target_hex]
                     }));
-                    s.last_sent_diff = diff;
                 }
-                let seed_hex = hex_plain(&kawpow_seed_hash(u64::from(job.donor_height)));
-                s.send_json(json!({
+                queue(json!({
                     "id": null,
                     "method": "mining.notify",
                     "params": [
                         job.id,
                         job.kawpow_seal_rev_hex,
-                        seed_hex,
+                        job.kawpow_seed_hex,
                         target_hex,
                         clean,
                         u64::from(job.donor_height),
@@ -1160,18 +1270,33 @@ impl StratumServer {
                 }));
             }
         }
-        s.last_job_sent = Instant::now();
-        s.note_job(job);
+        // Reserve one queue slot for the entire update. Never age out a job
+        // the miner has actually received for a notify that failed to queue.
+        if s.out.try_send(lines).is_ok() {
+            if s.waiting_for_work {
+                s.waiting_for_work = false;
+                s.last_share_time = Instant::now();
+                s.last_vardiff_retarget = s.last_share_time;
+                s.vardiff_shares.clear();
+            }
+            if diff_changed {
+                self.stats
+                    .update_worker_difficulty(&s.user, &s.worker_name, algo.as_str(), diff);
+            }
+            s.last_sent_diff = diff;
+            s.last_job_sent = Instant::now();
+            s.note_job(job);
+        }
     }
 
     fn build_stratum_job(
-        &self,
         wo: &WorkObject,
+        pending: Arc<[u8]>,
         algo: Algo,
-        share_difficulty: f64,
+        schedule: quai_primitives::Schedule,
     ) -> Result<StratumJob, String> {
         let header = wo
-            .auxiliary_work_header(self.miner.aux_schedule())
+            .auxiliary_work_header(schedule)
             .map_err(|e| e.to_string())?;
         let hw = header.wire();
         let aux_bytes = hw
@@ -1205,12 +1330,17 @@ impl StratumServer {
         };
         let mut seal_rev = kawpow_seal;
         seal_rev.reverse();
-        let quai_height =
-            share_rules::number(hw.number.as_deref().unwrap_or_default()).unwrap_or(0);
-        let jid = format!("{:x}", self.next_job_id.fetch_add(1, Ordering::Relaxed));
-
+        let quai_height = share_rules::number(hw.number.as_deref().unwrap_or_default())
+            .map_err(|e| e.to_string())?;
+        let raw_diff = crate::miner::template::workshare_difficulty(&header, algo.pow_id())?;
+        let network_target = crate::miner::difficulty_to_target(raw_diff);
+        let network_difficulty = raw_diff
+            .to_be_bytes()
+            .into_iter()
+            .fold(0.0, |v, b| v * 256.0 + f64::from(b))
+            / super::stats::hashes_per_diff(algo.as_str());
         Ok(StratumJob {
-            id: jid,
+            id: String::new(),
             algo,
             version,
             prev_hash_le,
@@ -1223,72 +1353,112 @@ impl StratumServer {
             donor_height,
             kawpow_seal,
             kawpow_seal_rev_hex: hex_plain(&seal_rev),
-            _quai_height: quai_height,
-            share_difficulty,
+            kawpow_seed_hex: if algo == Algo::Kawpow {
+                hex_plain(&kawpow_seed_hash(u64::from(donor_height)))
+            } else {
+                String::new()
+            },
+            quai_seal: header.seal_hash(),
+            quai_height,
+            parent: hw
+                .parent_hash
+                .as_ref()
+                .and_then(|h| h.value.as_slice().try_into().ok())
+                .ok_or("missing Quai parent hash")?,
+            signed: decoded_cb.signature_time,
+            network_difficulty,
+            network_target,
+            share_target: network_target,
+            pending,
+            share_difficulty: 0.0,
         })
     }
 
     async fn maintenance_loop(self: Arc<Self>) {
-        let mut last_head = self.miner.view().head();
-        let mut tpl_rx = self.miner.subscribe_template_updates();
-        let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
-        let mut maint_tick = tokio::time::interval(Duration::from_secs(5));
-
+        let mut heads = self.miner.view().head_events();
+        let mut templates = self.miner.subscribe_template_updates();
+        let mut last = self.miner.current_head();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !self.stop.load(Ordering::Relaxed) {
+            let mut periodic = false;
+            let mut donors = HashSet::new();
+            let mut all_donors = false;
             tokio::select! {
-                _ = poll_tick.tick() => {
-                    let head = self.miner.view().head();
-                    if head != last_head {
-                        last_head = head;
-                        self.broadcast_all(None, true, true).await;
+                _ = tick.tick() => periodic = true,
+                result = async {
+                    match &mut heads {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if matches!(result, Err(broadcast::error::RecvError::Closed)) {
+                        heads = None;
                     }
                 }
-                Ok(pow_id) = tpl_rx.recv() => {
-                    let algo = match pow_id {
-                        POW_SCRYPT => Some(Algo::Scrypt),
-                        POW_KAWPOW => Some(Algo::Kawpow),
-                        _ => Some(Algo::Sha256),
-                    };
-                    self.broadcast_all(algo, true, false).await;
-                }
-                _ = maint_tick.tick() => {
-                    self.check_stale_and_vardiff().await;
+                result = templates.recv() => match result {
+                    Ok(pow_id) => { donors.insert(pow_id); }
+                    Err(broadcast::error::RecvError::Lagged(_)) => all_donors = true,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
+            // Coalesce bursts after an expensive state build. The latest
+            // published snapshot is authoritative, including after a reorg.
+            loop {
+                match templates.try_recv() {
+                    Ok(pow_id) => {
+                        donors.insert(pow_id);
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => all_donors = true,
+                    Err(_) => break,
                 }
             }
-        }
-    }
-
-    async fn broadcast_all(&self, filter_algo: Option<Algo>, clean: bool, is_quai_change: bool) {
-        let list: Vec<Arc<Mutex<Session>>> = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for sess in list {
-            let send = {
-                let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
-                if !s.authorized
-                    || filter_algo.is_some_and(|a| a != s.algo)
-                    || (is_quai_change && s.parent_update_only)
-                {
-                    false
-                } else if is_quai_change && s.skip_quai_updates {
-                    s.skip_counter += 1;
-                    s.skip_counter.is_multiple_of(2)
-                } else {
-                    true
+            let current = self.miner.current_head();
+            let changed = current.is_some() && last != current;
+            if changed || all_donors || !donors.is_empty() {
+                let reorg = changed && last.map(|v| v.0) == current.map(|v| v.0);
+                if changed {
+                    last = current;
                 }
-            };
-            if send {
-                self.send_job_to_session(&sess, clean).await;
+                let sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let selected = sessions.into_iter().filter(|sess| {
+                    let mut s = sess.lock().unwrap_or_else(|e| e.into_inner());
+                    if !s.authorized {
+                        return false;
+                    }
+                    if all_donors || donors.contains(&s.algo.pow_id()) {
+                        return true;
+                    }
+                    if !changed {
+                        return false;
+                    }
+                    if s.algo != Algo::Kawpow && (s.custom_frequency || (reorg && !s.parent_update))
+                    {
+                        return false;
+                    }
+                    if s.skip_quai_updates {
+                        s.skip_counter = s.skip_counter.wrapping_add(1);
+                        return !s.skip_counter.is_multiple_of(2);
+                    }
+                    true
+                });
+                self.send_jobs(selected).await;
+            }
+            if periodic {
+                self.check_stale_and_vardiff().await;
             }
         }
     }
 
     async fn check_stale_and_vardiff(&self) {
         let now = Instant::now();
+        let mut selected = Vec::new();
         let list: Vec<Arc<Mutex<Session>>> = self
             .sessions
             .lock()
@@ -1305,7 +1475,10 @@ impl StratumServer {
                     continue;
                 }
                 let has_liveness = s.vardiff_enabled || s.miner_difficulty.is_some();
-                if has_liveness
+                if s.waiting_for_work {
+                    // Sync and a missing signed template are not miner idleness.
+                    needs_job = true;
+                } else if has_liveness
                     && now.saturating_duration_since(s.last_share_time) >= LIVENESS_TIMEOUT
                 {
                     drop_session = true;
@@ -1334,12 +1507,6 @@ impl StratumServer {
                                 s.vardiff = next;
                                 s.last_vardiff_retarget = now;
                                 needs_job = true;
-                                self.stats.update_worker_difficulty(
-                                    &s.user,
-                                    &s.worker_name,
-                                    s.algo.as_str(),
-                                    next,
-                                );
                             }
                         }
                     }
@@ -1349,16 +1516,17 @@ impl StratumServer {
                 }
             }
             if drop_session {
-                // Dropping the sender closes the TCP writer on idle liveness timeout
-                let sid = sess.lock().unwrap_or_else(|e| e.into_inner()).id;
-                self.sessions
-                    .lock()
+                // The reader also owns the session. Wake it so both socket
+                // halves close and a rig can reconnect instead of going silent.
+                sess.lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&sid);
+                    .disconnect
+                    .notify_one();
             } else if needs_job {
-                self.send_job_to_session(&sess, true).await;
+                selected.push(sess);
             }
         }
+        self.send_jobs(selected).await;
     }
 }
 
@@ -1387,7 +1555,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Public entrypoint for fuzzing Stratum `mining.authorize` username/password parsing.
-pub fn parse_auth_for_fuzz(username: &str, password: &str, location: &[u8; 2]) -> Result<(), String> {
+pub fn parse_auth_for_fuzz(
+    username: &str,
+    password: &str,
+    location: &[u8; 2],
+) -> Result<(), String> {
     parse_auth_identity(username, password, location).map(|_| ())
 }
 
@@ -1587,6 +1759,10 @@ async fn parse_proxy_header<R: tokio::io::AsyncBufRead + AsyncReadExt + Unpin>(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "job_tests.rs"]
+mod job_tests;
 
 #[cfg(test)]
 mod auth_tests {

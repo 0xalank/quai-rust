@@ -39,6 +39,8 @@ use tokio::net::TcpStream;
 struct MockView {
     chain: Arc<Chain>,
     genesis: Arc<BlockData>,
+    tip: RwLock<Arc<BlockData>>,
+    heads: tokio::sync::broadcast::Sender<Hash>,
     miner: RwLock<Option<Arc<Miner>>>,
 }
 
@@ -61,6 +63,8 @@ impl MockView {
         });
         Arc::new(Self {
             chain,
+            tip: RwLock::new(genesis.clone()),
+            heads: tokio::sync::broadcast::channel(2).0,
             genesis,
             miner: RwLock::new(None),
         })
@@ -68,6 +72,17 @@ impl MockView {
 
     fn set_miner(&self, miner: Arc<Miner>) {
         *self.miner.write().unwrap() = Some(miner);
+    }
+
+    // The fixture keeps the cheap local state and moves only the published
+    // head, as seen by the miner and Stratum's head subscription.
+    fn publish(&self, number: u64, hash: Hash) {
+        *self.tip.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(BlockData {
+            hash,
+            number,
+            ..(*self.genesis).clone()
+        });
+        assert!(self.heads.send(hash).is_ok());
     }
 
     fn miner(&self) -> Option<Arc<Miner>> {
@@ -99,12 +114,23 @@ impl ChainView for MockView {
         self.chain.location()
     }
     fn head(&self) -> u64 {
-        0
+        self.tip.read().unwrap_or_else(|e| e.into_inner()).number
+    }
+    fn head_events(&self) -> Option<tokio::sync::broadcast::Receiver<Hash>> {
+        Some(self.heads.subscribe())
     }
     fn block_by_number(&self, number: u64) -> Result<Option<Arc<BlockData>>, ViewError> {
+        let head = self.tip.read().unwrap_or_else(|e| e.into_inner());
+        if number == head.number {
+            return Ok(Some(head.clone()));
+        }
         Ok((number == 0).then(|| self.genesis.clone()))
     }
     fn block_by_hash(&self, hash: &Hash) -> Result<Option<Arc<BlockData>>, ViewError> {
+        let head = self.tip.read().unwrap_or_else(|e| e.into_inner());
+        if hash == &head.hash {
+            return Ok(Some(head.clone()));
+        }
         Ok((*hash == self.genesis.hash).then(|| self.genesis.clone()))
     }
     fn uncle_kinds(&self, _: &BlockData) -> Result<Arc<Vec<UncleKind>>, ViewError> {
@@ -345,6 +371,166 @@ async fn http_rpc(
     (status, hdrs.to_string(), body.to_string())
 }
 
+struct Rig {
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    login: String,
+}
+
+impl Rig {
+    async fn connect(addr: std::net::SocketAddr, name: &str) -> std::io::Result<Self> {
+        let (r, mut w) = TcpStream::connect(addr).await?.into_split();
+        let mut reader = BufReader::new(r);
+        let login = format!("0x00112233445566778899aabbccddeeff01020304.{name}");
+        stratum_send(
+            &mut w,
+            &json!({"id":1,"method":"mining.subscribe","params":[]}),
+        )
+        .await;
+        assert_eq!(stratum_recv_id(&mut reader, 1).await["result"][2], 4);
+        // This local pool's target accepts any hash. Network classification
+        // still uses the header's own difficulty.
+        stratum_send(
+            &mut w,
+            &json!({"id":2,"method":"mining.authorize","params":[login,"d=0.0000000001"]}),
+        )
+        .await;
+        assert_eq!(stratum_recv_id(&mut reader, 2).await["result"], true);
+        Ok(Self {
+            reader,
+            writer: w,
+            login,
+        })
+    }
+
+    async fn next_job(&mut self) -> Value {
+        loop {
+            let msg = stratum_recv(&mut self.reader).await;
+            if msg["method"] == "mining.notify" {
+                return msg["params"].clone();
+            }
+        }
+    }
+
+    async fn submit(&mut self, job: &Value, time: &str, nonce: &str) -> Value {
+        let msg = json!({"id":3, "method":"mining.submit",
+            "params":[self.login,job[0],"00000001",time,nonce]});
+        stratum_send(&mut self.writer, &msg).await;
+        stratum_recv_id(&mut self.reader, 3).await
+    }
+}
+
+#[tokio::test]
+async fn head_replacements_reuse_one_build_and_keep_inflight_shares_scoped() {
+    use quai_node::miner::auxpow::default_fallback_template;
+    use quai_node::stratum::stats::Rejection;
+    let view = MockView::new();
+    let miner = Miner::new(
+        view.chain.clone(),
+        view.clone(),
+        Arc::new(SharedCaches::new(2).unwrap()),
+        MinerConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let config = StratumConfig {
+        enabled: true,
+        sha_addr: Some("127.0.0.1:0".into()),
+        scrypt_addr: None,
+        kawpow_addr: None,
+        api_addr: None,
+        ..Default::default()
+    };
+    let handle = StratumServer::new(
+        config,
+        miner.clone(),
+        Arc::new(AtomicBool::new(false)),
+        Log::new(Level::Error),
+    )
+    .start()
+    .await
+    .unwrap();
+    let addr = handle.sha_addr.unwrap();
+    let mut a = Rig::connect(addr, "a").await.unwrap();
+    let first = a.next_job().await;
+    assert_eq!(first[8], true);
+    let mut b = Rig::connect(addr, "b").await.unwrap();
+    let other = b.next_job().await;
+    assert_ne!(first[0], other[0]);
+    let time = u32::from_str_radix(first[7].as_str().unwrap(), 16).unwrap();
+    let rolled = format!("{:08x}", time + 1);
+    assert_eq!(b.submit(&first, &rolled, "0000000f").await["error"][0], 21);
+    let mut builds = miner.subscribe_pending_header();
+    view.publish(0, [0xb2; 32]);
+    let (new_a, new_b) = tokio::join!(a.next_job(), b.next_job());
+    assert_eq!(new_a[8], true);
+    assert_ne!(new_a[0], new_b[0]);
+    assert_ne!(new_a[2], first[2]);
+    assert_eq!(new_a[2], new_b[2]);
+    assert!(builds.try_recv().is_ok());
+    assert!(
+        builds.try_recv().is_err(),
+        "each worker rebuilt the same block"
+    );
+
+    // The previous share still binds to the job it was issued against.
+    assert_eq!(a.submit(&first, &rolled, "0000000f").await["result"], true);
+    assert_eq!(a.submit(&first, &rolled, "0000000F").await["error"][0], 22);
+    assert_eq!(
+        a.submit(&first, "00000001", "00000010").await["error"][0],
+        20
+    );
+    assert_eq!(a.submit(&first, &rolled, "xyz").await["error"][0], 20);
+
+    let mut donor = default_fallback_template(POW_SHA_BCH, time + 1, 1);
+    miner.inject_aux_template_unchecked(donor.clone());
+    let refreshed = a.next_job().await;
+    assert_eq!(
+        refreshed[8], false,
+        "same donor and Quai parent should not flush working jobs"
+    );
+    donor.signature_time = Some(time + 2);
+    donor.prev_hash = Some(vec![7; 32]);
+    miner.inject_aux_template_unchecked(donor);
+    assert_eq!(a.next_job().await[8], true);
+
+    // A burst overflowing the tiny broadcast channel must converge to the
+    // latest canonical parent. Outside the network window the old job expires.
+    for n in 1..=8 {
+        view.publish(n, [n as u8; 32]);
+    }
+    let _ = a.next_job().await;
+    assert_eq!(a.submit(&first, &rolled, "00000011").await["error"][0], 21);
+    let totals = handle.stats.overview();
+    assert_eq!(
+        (
+            totals.valid_shares,
+            totals.stale_shares,
+            totals.invalid_shares
+        ),
+        (1, 2, 3)
+    );
+    for why in [
+        Rejection::UnknownJob,
+        Rejection::OutsideHeadWindow,
+        Rejection::Duplicate,
+        Rejection::Malformed,
+        Rejection::InvalidProof,
+    ] {
+        assert_eq!(totals.rejection_reasons.get(&why), Some(&1));
+    }
+    let stats = serde_json::to_value(totals).unwrap();
+    assert_eq!(stats["rejectionReasons"]["outsideHeadWindow"], 1);
+    assert_eq!(
+        stats["algorithms"]["sha256"]["rejectionReasons"],
+        stats["rejectionReasons"]
+    );
+    assert_eq!(stats["algorithms"]["scrypt"]["rejectionReasons"], json!({}));
+    assert_eq!(stats["algorithms"]["kawpow"]["rejectionReasons"], json!({}));
+    handle.stop();
+}
+
 #[tokio::test]
 async fn end_to_end_stratum_miner_dashboard_and_rpc_security() {
     let view = MockView::new();
@@ -370,10 +556,11 @@ async fn end_to_end_stratum_miner_dashboard_and_rpc_security() {
         ("kawpow", POW_KAWPOW),
     ] {
         let params = BlockTemplateParams::from_json(Some(&json!({
-            "powId": pow_id,
-            "coinbaseAddress": encode_hex(&coinbase),
+            "rules": [algo],
+            "coinbase": encode_hex(&coinbase),
         })))
         .unwrap();
+        assert_eq!((params.pow_id, params.coinbase), (pow_id, Some(coinbase)));
         let tpl = miner.get_block_template(&params).unwrap();
         assert!(tpl.get("bits").is_some(), "{algo} template missing bits");
         assert!(
@@ -688,6 +875,12 @@ async fn end_to_end_stratum_miner_dashboard_and_rpc_security() {
         assert_eq!(code, 200);
         let ni: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(ni["mining"], true);
+        assert_eq!(ni["work"]["withinHeadWindow"], true);
+        assert_eq!(ni["work"]["sha256"]["templateAvailable"], true);
+        assert_eq!(
+            ni["work"]["workshareGossip"],
+            json!({"queued": 0, "failed": 0})
+        );
 
         // Live WebSocket stream `/api/ws` pushes overview snapshot.
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{api_addr}/api/ws"))

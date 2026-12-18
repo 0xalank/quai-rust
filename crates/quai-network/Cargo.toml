@@ -20,6 +20,7 @@ libp2p-stream = { version = "=0.4.0-alpha", optional = true }
 crypto-bigint = { version = "=0.5.5", optional = true, default-features = false }
 
 [dev-dependencies]
+quai-alloc-metrics.workspace = true
 quai-execution = { path = "../quai-execution" }
 quai-consensus = { path = "../quai-consensus" }
 quai-store = { path = "../quai-store" }

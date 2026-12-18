@@ -18,6 +18,7 @@ k256 = { version = "=0.13.4", default-features = false, features = ["schnorr", "
 serde_json = "=1.0.154"
 
 [dev-dependencies]
+quai-alloc-metrics.workspace = true
 redb = "=4.5.0"
 
 [lints]

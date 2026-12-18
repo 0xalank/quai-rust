@@ -219,6 +219,9 @@ Run `./target/release/quai-node help` for the complete CLI reference.
 ## Testing & Verification
 
 ```sh
+# Compile all targets, including profiling examples, without running them
+cargo check --release --locked --workspace --all-targets
+
 # Full workspace test suite
 cargo test --release --locked --workspace
 
@@ -236,6 +239,10 @@ python3 scripts/render_rpc_parity.py --check
 python3 scripts/count_panics.py crates/*/src
 ! grep -rn "unsafe" crates/*/src/
 ```
+
+Workspace crates forbid unsafe code in every target. The fuzz tests and
+profiling examples use a separate, unpublished allocator in
+`crates/test-support/alloc-metrics`. It is a development dependency only.
 
 ### Quais.js SDK Acceptance
 

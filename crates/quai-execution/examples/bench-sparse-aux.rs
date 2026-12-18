@@ -11,42 +11,12 @@ use quai_primitives::{
 };
 use serde_json::json;
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Instant,
 };
-struct Counting;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-static CALLS: AtomicU64 = AtomicU64::new(0);
-fn track(n: usize) {
-    if ENABLED.load(Ordering::Relaxed) {
-        BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        CALLS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc_zeroed(l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        track(n);
-        System.realloc(p, l, n)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
-    }
-}
+
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: quai_alloc_metrics::Totals = quai_alloc_metrics::Totals::new();
 
 fn address(n: u64) -> Address {
     let mut a = [0; 20];
@@ -144,7 +114,7 @@ fn main() {
     let expected = transition(memory.clone());
     let expected_root = expected.etxs().root().unwrap();
     let start = Instant::now();
-    ENABLED.store(allocations, Ordering::Relaxed);
+    ALLOCATOR.enable(allocations);
     let snapshot = Arc::new(Mutex::new(db.snapshot(Some(parent)).unwrap()));
     let (before, utxos) = if mode == "sparse" {
         state_store::restore_sparse(snapshot.clone(), &parent_c).unwrap()
@@ -163,10 +133,10 @@ fn main() {
             Ok(raw)
         })
         .unwrap();
-    ENABLED.store(false, Ordering::Relaxed);
+    ALLOCATOR.enable(false);
     let elapsed = start.elapsed().as_nanos() as u64;
-    let allocated = BYTES.load(Ordering::Relaxed);
-    let calls = CALLS.load(Ordering::Relaxed);
+    let allocated = ALLOCATOR.bytes();
+    let calls = ALLOCATOR.calls();
     let loaded_queue = before.etxs().loaded_entries();
     let loaded_lockups = before.loaded_lockups();
     let completed = completed.unwrap();

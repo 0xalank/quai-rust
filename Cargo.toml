@@ -1,7 +1,10 @@
 [workspace]
 members = ["crates/quai-rpc", "crates/quai-store", "crates/quai-primitives", "crates/quai-network", "crates/quai-execution", "crates/quai-consensus", "crates/quai-node"]
-exclude = ["vendor", "fuzz"]
+exclude = ["vendor", "fuzz", "crates/test-support/alloc-metrics"]
 resolver = "2"
+
+[workspace.dependencies]
+quai-alloc-metrics = { path = "crates/test-support/alloc-metrics" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

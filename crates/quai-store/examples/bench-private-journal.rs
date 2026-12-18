@@ -1,39 +1,10 @@
 //! Fixed private journal switches. Gross allocation sampling is a separate run.
 use quai_store::journal::{Checkpoint, ScratchJournal};
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Instant,
-};
-struct Counting;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-static CALLS: AtomicU64 = AtomicU64::new(0);
-fn track(n: usize) {
-    if ENABLED.load(Ordering::Relaxed) {
-        BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        CALLS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc_zeroed(l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        track(n);
-        System.realloc(p, l, n)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
-    }
-}
+use std::time::Instant;
+
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: quai_alloc_metrics::Totals = quai_alloc_metrics::Totals::new();
+
 fn main() {
     let allocations = std::env::args()
         .nth(1)
@@ -81,17 +52,17 @@ fn main() {
     let path = store.reorg_path(b).unwrap();
     assert_eq!((path.0.len(), path.1.len()), (16, 16));
     let start = Instant::now();
-    ENABLED.store(allocations, Ordering::Relaxed);
+    ALLOCATOR.enable(allocations);
     for n in 0..switches {
         let next = if n % 2 == 0 { b } else { a };
         store
             .publish(store.head(), std::hint::black_box(next))
             .unwrap();
     }
-    ENABLED.store(false, Ordering::Relaxed);
+    ALLOCATOR.enable(false);
     let elapsed = start.elapsed().as_nanos() / switches as u128;
-    let bytes = BYTES.load(Ordering::Relaxed) / switches;
-    let calls = CALLS.load(Ordering::Relaxed) / switches;
+    let bytes = ALLOCATOR.bytes() / switches;
+    let calls = ALLOCATOR.calls() / switches;
     assert_eq!(store.head(), Some(a));
     let cp = store.load(a).unwrap();
     assert_eq!(cp.height, 63);

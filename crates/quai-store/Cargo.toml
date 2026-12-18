@@ -12,5 +12,8 @@ sha2 = "=0.10.9"
 redb = "=4.5.0"
 quai-primitives = { path = "../quai-primitives" }
 
+[dev-dependencies]
+quai-alloc-metrics.workspace = true
+
 [lints]
 workspace = true

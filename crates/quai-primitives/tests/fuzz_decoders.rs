@@ -16,6 +16,18 @@ use std::collections::HashMap;
 mod fuzz;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+#[test]
+fn peak_counts_live_bytes_instead_of_summing_reallocations() {
+    let (data, peak) = fuzz::peak_during(|| {
+        let mut data = std::hint::black_box(vec![0u8; 1024]);
+        data.reserve_exact(3072);
+        data
+    });
+    assert_eq!(peak, data.capacity());
+    drop(data);
+    assert_eq!(fuzz::peak_during(|| ()).1, 0);
+}
+
 /// Accepted inputs whose re-encoding equals the input byte for byte. Protobuf
 /// accepts non-canonical forms (unknown fields, field order), so the test
 /// asserts a fixed point and only reports how many inputs were identical.

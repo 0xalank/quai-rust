@@ -8,40 +8,10 @@ use quai_consensus::{
 };
 use quai_primitives::{decode_hex, encode_hex};
 use serde_json::{json, Value};
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Instant,
-};
-struct Counting;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-static CALLS: AtomicU64 = AtomicU64::new(0);
-fn track(n: usize) {
-    if ENABLED.load(Ordering::Relaxed) {
-        BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        CALLS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc_zeroed(l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        track(n);
-        System.realloc(p, l, n)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
-    }
-}
+use std::time::Instant;
+
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: quai_alloc_metrics::Totals = quai_alloc_metrics::Totals::new();
 
 fn raw(v: &Value) -> Vec<u8> {
     decode_hex(v.as_str().unwrap()).unwrap()
@@ -102,7 +72,7 @@ fn main() {
     let mut received = 0;
     let mut contexts = 0;
     let start = Instant::now();
-    ENABLED.store(allocations, Ordering::Relaxed);
+    ALLOCATOR.enable(allocations);
     for (r, views) in records.iter().zip(witnesses) {
         let old = store.head();
         let candidate = store
@@ -120,10 +90,10 @@ fn main() {
         received += candidate.execution_inbound_etxs;
         contexts += candidate.hierarchy_contexts;
     }
-    ENABLED.store(false, Ordering::Relaxed);
+    ALLOCATOR.enable(false);
     let elapsed = start.elapsed().as_nanos() / records.len() as u128;
-    let bytes = BYTES.load(Ordering::Relaxed) / records.len() as u64;
-    let calls = CALLS.load(Ordering::Relaxed) / records.len() as u64;
+    let bytes = ALLOCATOR.bytes() / records.len() as u64;
+    let calls = ALLOCATOR.calls() / records.len() as u64;
     let state = store.restore(store.head()).unwrap();
     let last = rows.last().unwrap();
     assert_eq!(

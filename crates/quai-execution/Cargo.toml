@@ -18,6 +18,7 @@ blake2 = "=0.10.6"
 chacha20 = "=0.9.1"
 
 [dev-dependencies]
+quai-alloc-metrics.workspace = true
 prost = "=0.14.4"
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
 

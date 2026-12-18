@@ -2,44 +2,11 @@
 use quai_rpc::{App, Config};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Instant,
-};
+use std::time::Instant;
 
-struct Counted;
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ACTIVE.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        }
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if ACTIVE.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        }
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, n: usize) -> *mut u8 {
-        if ACTIVE.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        }
-        unsafe { System.realloc(p, layout, n) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Counted = Counted;
+static ALLOCATOR: quai_alloc_metrics::Totals = quai_alloc_metrics::Totals::new();
+
 #[derive(Deserialize)]
 struct Case {
     name: String,
@@ -79,18 +46,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let elapsed=start.elapsed().as_secs_f64();
             let allocation_iterations=256;
-            ALLOCS.store(0,Ordering::Relaxed);BYTES.store(0,Ordering::Relaxed);
-            ACTIVE.store(true,Ordering::Relaxed);
+            ALLOCATOR.reset();
+            ALLOCATOR.enable(true);
             for _ in 0..allocation_iterations {
                 let response=app.handle(&body).await;
                 assert_eq!(response.as_deref(),Some(expected.as_slice()));
                 std::hint::black_box(response);
             }
-            ACTIVE.store(false,Ordering::Relaxed);
+            ALLOCATOR.enable(false);
             values.push(json!({"name":c.name,"iterations":iterations,"validated_calls":iterations+128+allocation_iterations+1,
                 "elapsed_seconds":elapsed,"ns_per_request":elapsed*1e9/iterations as f64,
-                "allocation_calls_per_request":ALLOCS.load(Ordering::Relaxed) as f64/allocation_iterations as f64,
-                "gross_allocated_bytes_per_request":BYTES.load(Ordering::Relaxed) as f64/allocation_iterations as f64,
+                "allocation_calls_per_request":ALLOCATOR.calls() as f64/allocation_iterations as f64,
+                "gross_allocated_bytes_per_request":ALLOCATOR.bytes() as f64/allocation_iterations as f64,
                 "response_bytes":expected.len(),"allocation_samples":allocation_iterations}));
         }
         values

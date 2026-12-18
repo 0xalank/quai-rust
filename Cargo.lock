@@ -2530,6 +2530,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "quai-alloc-metrics"
+version = "0.1.0"
+
+[[package]]
 name = "quai-consensus"
 version = "0.1.0"
 dependencies = [
@@ -2537,6 +2541,7 @@ dependencies = [
  "hmac",
  "k256",
  "prost",
+ "quai-alloc-metrics",
  "quai-execution",
  "quai-primitives",
  "quai-store",
@@ -2556,6 +2561,7 @@ dependencies = [
  "k256",
  "num-bigint",
  "prost",
+ "quai-alloc-metrics",
  "quai-primitives",
  "quai-store",
  "ripemd",
@@ -2574,6 +2580,7 @@ dependencies = [
  "libp2p",
  "libp2p-stream",
  "prost",
+ "quai-alloc-metrics",
  "quai-consensus",
  "quai-execution",
  "quai-primitives",
@@ -2617,6 +2624,7 @@ dependencies = [
  "blake3",
  "k256",
  "prost",
+ "quai-alloc-metrics",
  "secp256k1",
  "serde",
  "serde_json",
@@ -2631,6 +2639,7 @@ dependencies = [
  "axum",
  "crypto-bigint",
  "futures-util",
+ "quai-alloc-metrics",
  "quai-consensus",
  "quai-execution",
  "quai-primitives",
@@ -2646,6 +2655,7 @@ dependencies = [
 name = "quai-store"
 version = "0.1.0"
 dependencies = [
+ "quai-alloc-metrics",
  "quai-primitives",
  "redb",
  "serde",

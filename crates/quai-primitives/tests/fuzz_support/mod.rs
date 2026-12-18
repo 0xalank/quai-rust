@@ -2,57 +2,14 @@
 //! tests through `#[path]`. It has a splitmix64 generator, byte mutators, a
 //! per-thread peak-allocation counter, and a fixture hex corpus reader.
 #![allow(dead_code)]
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-pub struct Counting;
-thread_local! {
-    static CUR: Cell<usize> = const { Cell::new(0) };
-    static PEAK: Cell<usize> = const { Cell::new(0) };
-}
-fn add(n: usize) {
-    CUR.with(|c| {
-        let v = c.get() + n;
-        c.set(v);
-        PEAK.with(|p| p.set(p.get().max(v)));
-    });
-}
-fn sub(n: usize) {
-    CUR.with(|c| c.set(c.get().saturating_sub(n)));
-}
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        add(l.size());
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        add(l.size());
-        System.alloc_zeroed(l)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        sub(l.size());
-        System.dealloc(p, l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if n >= l.size() {
-            add(n - l.size())
-        } else {
-            sub(l.size() - n)
-        }
-        System.realloc(p, l, n)
-    }
-}
 #[global_allocator]
-static ALLOC: Counting = Counting;
+static ALLOC: quai_alloc_metrics::ThreadPeak = quai_alloc_metrics::ThreadPeak::new();
 
 /// Peak extra live bytes while `f` runs on this thread.
 pub fn peak_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let base = CUR.with(|c| c.get());
-    PEAK.with(|p| p.set(base));
-    let r = f();
-    let peak = PEAK.with(|p| p.get());
-    (r, peak.saturating_sub(base))
+    ALLOC.peak_during(f)
 }
 
 pub struct Rng(pub u64);

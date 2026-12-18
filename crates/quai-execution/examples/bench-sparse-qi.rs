@@ -8,42 +8,13 @@ use quai_execution::{
 use quai_primitives::{encode_hex, transaction::keccak};
 use serde_json::json;
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Instant,
 };
-struct Counting;
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-static CALLS: AtomicU64 = AtomicU64::new(0);
-fn track(n: usize) {
-    if ENABLED.load(Ordering::Relaxed) {
-        BYTES.fetch_add(n as u64, Ordering::Relaxed);
-        CALLS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc(l)
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        track(l.size());
-        System.alloc_zeroed(l)
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        track(n);
-        System.realloc(p, l, n)
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        System.dealloc(p, l)
-    }
-}
+
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: quai_alloc_metrics::Totals = quai_alloc_metrics::Totals::new();
+
 fn point(n: u64) -> OutPoint {
     OutPoint {
         hash: keccak(&n.to_be_bytes()),
@@ -113,7 +84,7 @@ fn main() {
         expected.insert(point(count + n), value(count + n)).unwrap();
     }
     let started = Instant::now();
-    ENABLED.store(allocations, Ordering::Relaxed);
+    ALLOCATOR.enable(allocations);
     let snapshot = db.snapshot(Some(parent)).unwrap();
     let (before, before_u) = if mode == "sparse" {
         state_store::restore_sparse_qi(Arc::new(Mutex::new(snapshot)), &parent_state).unwrap()
@@ -135,7 +106,7 @@ fn main() {
             Ok(metadata)
         })
         .unwrap();
-    ENABLED.store(false, Ordering::Relaxed);
+    ALLOCATOR.enable(false);
     let elapsed = started.elapsed().as_nanos() as u64;
     let loaded = before_u.loaded_entries();
     let completed = completed.unwrap();
@@ -161,8 +132,8 @@ fn main() {
     );
     let mut out = json!({"backend":mode,"mode":if allocations{"allocations"}else{"timing"},"parent_raw_entries":count,"removed":4,"created":4,"touched_membership_keys":8,"final_raw_entries":after_u.raw_len(),"final_consensus_count":after_u.consensus_size(),"final_utxo_root":encode_hex(&after_u.root()),"final_local_digest":encode_hex(&completed.digest),"final_version":encode_hex(&committed.version.id),"point_records_decoded":loaded,"native_block_admission":false});
     if allocations {
-        out["gross_allocated_bytes"] = BYTES.load(Ordering::Relaxed).into();
-        out["allocation_requests"] = CALLS.load(Ordering::Relaxed).into();
+        out["gross_allocated_bytes"] = ALLOCATOR.bytes().into();
+        out["allocation_requests"] = ALLOCATOR.calls().into();
     } else {
         out["ns_per_transition"] = elapsed.into();
     }

@@ -12,14 +12,20 @@ external=ROOT/'licenses/upstream/sources.json';external=json.loads(external.read
 parts=['Third-party Rust dependency licenses\n\nPinned native and optional private-transport dependencies. Original copyright and attribution text follows.\n']
 missing=[];count=0
 for package in sorted(metadata['packages'],key=lambda p:(p['name'],p['version'])):
- if package['source'] is None or(package['name'],package['version'])not in selected:continue
+ if (package['name'],package['version']) not in selected:continue
  directory=Path(package['manifest_path']).parent
+ # Cargo reports path-patched libraries as local. Retain third-party
+ # notices for vendor/ while excluding first-party workspace members.
+ if package['source'] is None and ROOT/'vendor' not in directory.parents:continue
  candidates={f for pattern in ['LICENSE*','LICENCE*','COPYING*','NOTICE*','UNLICENSE*','license*']for f in directory.glob(pattern)if f.is_file()}
  if package.get('license_file'):candidates.add(directory/package['license_file'])
  if not candidates:
   item=external.get(package['name']+' '+package['version'])
   if item:
-   source=ROOT/item['file'];assert hashlib.sha256(source.read_bytes()).hexdigest()==item['sha256'];candidates.add(source)
+   source=ROOT/item['file']
+   if hashlib.sha256(source.read_bytes()).hexdigest()!=item['sha256']:
+    raise SystemExit('Upstream notice digest mismatch for '+package['name'])
+   candidates.add(source)
  if not candidates:missing.append(package['name']+' '+package['version']);continue
  count+=1;parts.append('\n'+'='*72+'\n'+package['name']+' '+package['version']+'\nLicense expression: '+str(package.get('license'))+'\n')
  for source in sorted(candidates):parts.append('\n'+source.name+'\n\n'+source.read_text(errors='strict')+'\n')

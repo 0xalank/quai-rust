@@ -1,4 +1,14 @@
 {
+  "asn1-rs-impl 0.2.0": {
+    "file": "licenses/upstream/asn1-rs-impl-0.2.0-LICENSE-MIT",
+    "name": "asn1-rs-impl",
+    "path_in_vcs": "impl",
+    "repository": "https://github.com/rusticata/asn1-rs",
+    "revision": "a20e5f7319c896737ad0f2557037817b91ad854f",
+    "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
+    "url": "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT",
+    "version": "0.2.0"
+  },
   "base256emoji 1.0.2": {
     "file": "licenses/upstream/base256emoji-1.0.2-DECLARED-MIT.txt",
     "manifest_sha256": "b3992cebc64caf18ef80bf4d9e3488e78ffb70e1860d519a6b2afe0968722673",
@@ -189,6 +199,18 @@
     "url": "https://raw.githubusercontent.com/libp2p/rust-libp2p/7b9a558e3188eaf20a14bd8388d5e9b6e2aa9a23/LICENSE",
     "version": "0.47.0"
   },
+  "libp2p-quic 0.13.1": {
+    "crate_sha256": "9dcc597d70bf7f6f30cbe07081802c836184e48416e89e9ce73a0ba2c56a319e",
+    "file": "licenses/upstream/libp2p-quic-0.13.1-MIT.txt",
+    "name": "libp2p-quic",
+    "path_in_vcs": "transports/quic",
+    "repository": "https://github.com/libp2p/rust-libp2p",
+    "revision": "7b64d614aa5e97333e491c9cb13c840153cdb19c",
+    "sha256": "97984b735beb8f840da40bb24dd74fdfede6aed23ff568b6077c15792c3ebf05",
+    "source": "Cargo.lock verified crate, src/lib.rs license and copyright lines from src/**/*.rs",
+    "url": null,
+    "version": "0.13.1"
+  },
   "libp2p-relay 0.21.1": {
     "file": "licenses/upstream/libp2p-relay-0.21.1-LICENSE",
     "name": "libp2p-relay",
@@ -248,6 +270,26 @@
     "sha256": "e10098b8c52fd18ad0f116aac2c0dba1e99ca125d6848640c00688e160a3ee7d",
     "url": "https://raw.githubusercontent.com/libp2p/rust-libp2p/4682e735cbdfd8f2b59f5478591a4e8ae552fa68/LICENSE",
     "version": "0.44.1"
+  },
+  "libp2p-tls 0.6.2": {
+    "file": "licenses/upstream/libp2p-tls-0.6.2-LICENSE",
+    "name": "libp2p-tls",
+    "path_in_vcs": "transports/tls",
+    "repository": "https://github.com/libp2p/rust-libp2p",
+    "revision": "c9bd92ba2d4727d79b0c2623c20c998a4e60995a",
+    "sha256": "e10098b8c52fd18ad0f116aac2c0dba1e99ca125d6848640c00688e160a3ee7d",
+    "url": "https://raw.githubusercontent.com/libp2p/rust-libp2p/c9bd92ba2d4727d79b0c2623c20c998a4e60995a/LICENSE",
+    "version": "0.6.2"
+  },
+  "libp2p-upnp 0.5.0": {
+    "file": "licenses/upstream/libp2p-upnp-0.5.0-LICENSE",
+    "name": "libp2p-upnp",
+    "path_in_vcs": "protocols/upnp",
+    "repository": "https://github.com/libp2p/rust-libp2p",
+    "revision": "7b9a558e3188eaf20a14bd8388d5e9b6e2aa9a23",
+    "sha256": "e10098b8c52fd18ad0f116aac2c0dba1e99ca125d6848640c00688e160a3ee7d",
+    "url": "https://raw.githubusercontent.com/libp2p/rust-libp2p/7b9a558e3188eaf20a14bd8388d5e9b6e2aa9a23/LICENSE",
+    "version": "0.5.0"
   },
   "libp2p-yamux 0.47.0": {
     "file": "licenses/upstream/libp2p-yamux-0.47.0-LICENSE",
@@ -344,5 +386,15 @@
     "sha256": "96d0399a8b41fe504c3bc0afdedd128b152570401606afc10daf37b046adb925",
     "url": null,
     "version": "0.13.10"
+  },
+  "yasna 0.5.2": {
+    "file": "licenses/upstream/yasna-0.5.2-LICENSE-MIT",
+    "name": "yasna",
+    "path_in_vcs": "",
+    "repository": "https://github.com/qnighy/yasna.rs",
+    "revision": "b7e65f9a4c317494cce2d18ea02b3d6eaaea7985",
+    "sha256": "2a7df90e60fd5512b8bca35d3ce90e068f21c52d962855053fd1d9e2e7ca0f16",
+    "url": "https://raw.githubusercontent.com/qnighy/yasna.rs/b7e65f9a4c317494cce2d18ea02b3d6eaaea7985/LICENSE-MIT",
+    "version": "0.5.2"
   }
 }

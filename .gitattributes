@@ -1,0 +1,2 @@
+# Keep bundled upstream notices byte-for-byte, including original line endings and spaces.
+/THIRD_PARTY_LICENSES.txt -text whitespace=-blank-at-eol

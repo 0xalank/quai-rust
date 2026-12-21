@@ -900,6 +900,10 @@ Gate: Quais.js and Pelagus work against the Rust node.
        Allow test balances only on a fresh local chain with no peers or
        transaction forwarding. Keep public chain validation unchanged.
 
+10. [x] Bind the Apple silicon notice bundle to the pinned dependency
+        graph, including vendored packages and upstream license files
+        missing from the published crates.
+
 ## Phase 4: speed
 
 Gate: mainnet replay is at least as fast as Go and uses less memory.
@@ -1241,3 +1245,4 @@ Mining, block templates and Stratum come last.
 | 2026-12-21 | Phase 2.6 | Two local Colosseum receivers installed a pinned checkpoint at 7,682,000 and replayed 2,000 retained blocks. Both matched all ten execution roots and the reference set of 573,088 Qi outputs. Quiet and single-announcement connections closed a 103-block gap. A changed controller history was refused. |
 | 2026-12-21 | Phase 3.9 | The standalone local chain on ID 1337 passed funding, checkpoint recovery and refusal tests. Flow's disposable contract test exercised payment, expiry and refunds, including rejection of wrong secrets and repeat submissions. |
 | 2026-12-21 | Phase 4.6 | Replayed the Go export from genesis through 27,406 with receipts and background compaction. The final checkpoint reopened at the expected head. The replay recorded no inline compaction. Checkpoint tests also exercised interrupted writes and recovery from an earlier version of the same database. |
+| 2026-12-21 | Phase 3.10 | Rebuilt and checked the Apple silicon notices offline. The bundle now covers 319 packages, including both vendored libraries and the Unix storage dependency. All 270 previous notice sections were preserved byte for byte. |

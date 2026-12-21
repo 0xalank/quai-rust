@@ -49,7 +49,6 @@ use quai_consensus::{
 use quai_execution::{
     historical::History as _,
     qi::{OutPoint, UtxoView},
-    state_store::Commitment,
 };
 use quai_primitives::{transaction::Address, work::WorkObject, Hash};
 use quai_rpc::view::{
@@ -683,11 +682,18 @@ impl Live {
     }
 }
 
+// A live view must only retain Live::current. Holding even an unused
+// startup snapshot here keeps a redb read transaction open for the whole
+// sync, so pages from pruned blocks can never be reused.
+#[derive(Clone)]
+enum ViewSource {
+    Fixed(Arc<Snapshot>),
+    Following(Arc<Live>),
+}
+
 pub struct ExportView {
     chain: Arc<Chain>,
-    /// The snapshot of a fixed or pinned view; a live view reads `live`.
-    snap: Arc<Snapshot>,
-    live: Option<Arc<Live>>,
+    source: ViewSource,
     /// The running node's shared figures (a live view and its pins).
     node: Option<Arc<NodeInfo>>,
     caches: Arc<SharedCaches>,
@@ -698,8 +704,7 @@ pub struct ExportView {
     pool: Option<Arc<TxPoolService>>,
     /// The mining worker, if configured on this node.
     miner: Option<Arc<crate::miner::Miner>>,
-    /// State checkpoint directory for `--archive` historical state lookups.
-    state_dir: Option<std::path::PathBuf>,
+    archive: Option<store::ArchiveReader>,
     /// Concurrent read handle on `past.redb` for lockup/trim history when
     /// building full blocks with pruned block storage (`--compact-miner`).
     past_reader: Option<crate::store::PastReader>,
@@ -728,22 +733,13 @@ fn checkpoint_state(
     chain: &Chain,
     cp: &checkpoint::Checkpoint,
     head: &Record,
-) -> Result<(State, Hash, Hash), String> {
+    reader: Option<&StoreReader>,
+) -> Result<(State, Hash, Hash, store::ArchiveReader), String> {
     let height = cp.height;
     let section = cp
         .state
         .clone()
         .ok_or_else(|| format!("checkpoint {height} has no state"))?;
-    let commitment = Commitment {
-        roots: quai_execution::state_image::Roots {
-            evm: section.evm,
-            etx: section.etx,
-            utxo: section.utxo,
-            accounts: section.accounts,
-            utxo_count: section.utxo_count,
-        },
-        digest: section.digest,
-    };
     let body = head.object().header().wire();
     if section.evm != hash_of(&body.evm_root)
         || section.etx != hash_of(&body.etx_set_root)
@@ -753,18 +749,17 @@ fn checkpoint_state(
             "checkpoint {height} state roots differ from the head header"
         ));
     }
-    let store = StateStore::open(
+    let store = StateStore::open_checkpoint(
         dir,
         store::profile(&chain.spec().environment, &chain.genesis_hash()),
-        height,
-        section.version,
-        commitment,
+        cp,
+        reader,
     )
     .map_err(|e| format!("state {height}: {e}"))?;
     let state = store
         .restore()
         .map_err(|e| format!("state {height}: {e}"))?;
-    Ok((state, section.evm, section.etx))
+    Ok((state, section.evm, section.etx, store.archive_reader()))
 }
 fn latest_checkpoint(dir: &Path, chain: &Chain) -> Result<Option<checkpoint::Checkpoint>, String> {
     let list = checkpoint::list(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -772,6 +767,9 @@ fn latest_checkpoint(dir: &Path, chain: &Chain) -> Result<Option<checkpoint::Che
         return Ok(None);
     };
     let cp = checkpoint::read(path).map_err(|e| e.to_string())?;
+    if cp.peer_anchor.is_some() {
+        return Err(format!("checkpoint {height} has a peer origin. Serve it with run --state-bootstrap and the independently verified original pin"));
+    }
     if cp.height != *height
         || cp.environment != chain.spec().environment
         || cp.genesis != chain.genesis_hash()
@@ -782,22 +780,20 @@ fn latest_checkpoint(dir: &Path, chain: &Chain) -> Result<Option<checkpoint::Che
 }
 
 impl ExportView {
-    fn with_snapshot(
-        chain: Arc<Chain>,
-        snap: Arc<Snapshot>,
-        live: Option<Arc<Live>>,
-    ) -> Result<Self, String> {
+    fn with_snapshot(chain: Arc<Chain>, source: ViewSource) -> Result<Self, String> {
         Ok(Self {
             chain,
-            snap,
-            node: live.as_ref().map(|l| l.node.clone()),
-            live,
+            node: match &source {
+                ViewSource::Following(live) => Some(live.node.clone()),
+                ViewSource::Fixed(_) => None,
+            },
+            source,
             caches: Arc::new(SharedCaches::new(2).map_err(|e| e.to_string())?),
             blocks: lru(),
             kinds: lru(),
             pool: None,
             miner: None,
-            state_dir: None,
+            archive: None,
             past_reader: None,
         })
     }
@@ -805,15 +801,14 @@ impl ExportView {
     pub fn share(&self) -> Self {
         Self {
             chain: self.chain.clone(),
-            snap: self.snap.clone(),
-            live: self.live.clone(),
+            source: self.source.clone(),
             node: self.node.clone(),
             caches: self.caches.clone(),
             blocks: self.blocks.clone(),
             kinds: self.kinds.clone(),
             pool: self.pool.clone(),
             miner: self.miner.clone(),
-            state_dir: self.state_dir.clone(),
+            archive: self.archive.clone(),
             past_reader: self.past_reader.clone(),
         }
     }
@@ -825,10 +820,8 @@ impl ExportView {
     pub fn set_miner(&mut self, miner: Arc<crate::miner::Miner>) {
         self.miner = Some(miner);
     }
-    /// Record the state directory so `--archive` historical state queries can
-    /// open persisted versions from `state-*.redb`.
-    pub fn set_state_dir(&mut self, dir: std::path::PathBuf) {
-        self.state_dir = Some(dir);
+    pub(crate) fn set_archive(&mut self, reader: store::ArchiveReader) {
+        self.archive = Some(reader);
     }
     /// Shared PoW caches (also reused by the mining worker).
     pub fn caches(&self) -> &Arc<SharedCaches> {
@@ -919,7 +912,7 @@ impl ExportView {
             ));
         }
         let head_record = index.record(head).map_err(|e| e.to_string())?;
-        let (state, evm, etx) = checkpoint_state(&dir, &chain, &cp, &head_record)?;
+        let (state, evm, etx, _) = checkpoint_state(&dir, &chain, &cp, &head_record, None)?;
         let by_address = address_index(&state.utxos);
         log.info(&format!(
             "rpc view: {} zone blocks, {} transactions, head {head} {}, {} accounts, {} UTXOs{} ({:.1}s)",
@@ -948,9 +941,7 @@ impl ExportView {
             head_entropy: OnceLock::new(),
             mining_history: OnceLock::new(),
         });
-        let mut view = Self::with_snapshot(chain, snap, None)?;
-        view.set_state_dir(dir);
-        Ok(view)
+        Self::with_snapshot(chain, ViewSource::Fixed(snap))
     }
     /// Serve the block store of `datadir` for `environment`: with state, up
     /// to the latest state checkpoint and its state; without, the whole store.
@@ -974,7 +965,7 @@ impl ExportView {
             .map_err(|e| e.to_string())?;
         let reader = store.reader().map_err(|e| e.to_string())?;
         let (store_head, _) = reader.head().ok_or("the block store is empty")?;
-        let (head, state) = if with_state {
+        let (head, state, archive) = if with_state {
             let cp = latest_checkpoint(&dir, &chain)?
                 .ok_or_else(|| format!("no state checkpoint in {}", dir.display()))?;
             if reader.hash_at(cp.height).map_err(|e| e.to_string())? != Some(cp.block) {
@@ -989,13 +980,15 @@ impl ExportView {
                 .map_err(|e| e.to_string())?
                 .ok_or("checkpoint block bytes")?;
             let record = Record::decode(&stored.block).map_err(|e| e.to_string())?;
-            let (state, evm, etx) = checkpoint_state(&dir, &chain, &cp, &record)?;
+            let (state, evm, etx, archive) =
+                checkpoint_state(&dir, &chain, &cp, &record, Some(&reader))?;
             (
                 (cp.height, cp.block),
                 Some(Arc::new(HeadState::new(state, evm, etx))),
+                Some(archive),
             )
         } else {
-            (reader.head().ok_or("the block store is empty")?, None)
+            (reader.head().ok_or("the block store is empty")?, None, None)
         };
         log.info(&format!(
             "rpc view: block store {} (base {}, head {store_head}), serving to {} {}{}",
@@ -1020,10 +1013,8 @@ impl ExportView {
             head_entropy: OnceLock::new(),
             mining_history: OnceLock::new(),
         });
-        let mut view = Self::with_snapshot(chain, snap, None)?;
-        if with_state {
-            view.set_state_dir(dir);
-        }
+        let mut view = Self::with_snapshot(chain, ViewSource::Fixed(snap))?;
+        view.archive = archive;
         Ok(view)
     }
     /// The view of a running node; `Live::publish` moves its head.
@@ -1049,20 +1040,29 @@ impl ExportView {
             mining_history: OnceLock::new(),
         });
         let live = Arc::new(Live {
-            current: RwLock::new(snap.clone()),
+            current: RwLock::new(snap),
             events,
             removed,
             chain: chain_tx,
             unlocks,
             node: Arc::new(NodeInfo::default()),
         });
-        Ok((Self::with_snapshot(chain, snap, Some(live.clone()))?, live))
+        Ok((
+            Self::with_snapshot(chain, ViewSource::Following(live.clone()))?,
+            live,
+        ))
     }
     /// The snapshot this call reads: the published head of a live view.
     fn snap(&self) -> Arc<Snapshot> {
-        match &self.live {
-            Some(l) => l.current.read().unwrap_or_else(|e| e.into_inner()).clone(),
-            None => self.snap.clone(),
+        match &self.source {
+            ViewSource::Following(l) => l.current.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            ViewSource::Fixed(snap) => snap.clone(),
+        }
+    }
+    fn following(&self) -> Option<&Live> {
+        match &self.source {
+            ViewSource::Following(live) => Some(live),
+            ViewSource::Fixed(_) => None,
         }
     }
 
@@ -1674,24 +1674,18 @@ impl ExportView {
             Ok(StateAt::Empty) => Ok(quai_execution::evm::state::World::default()),
             Ok(StateAt::Head) => Ok(head_state(snap)?.state.world.clone()),
             Err(err) => {
-                if let Some(dir) = &self.state_dir {
+                if let Some(archive) = &self.archive {
                     if let Some(entry) = snap.blocks.state_version_at(block.number)? {
                         let body = block.object.header().wire();
-                        let evm = hash_of(&body.evm_root);
-                        if entry.commitment.roots.evm == evm {
-                            let store = StateStore::open(
-                                dir,
-                                store::profile(
-                                    &self.chain.spec().environment,
-                                    &self.chain.genesis_hash(),
-                                ),
-                                entry.file_height,
-                                entry.version,
-                                entry.commitment,
-                            )
-                            .map_err(read_error)?;
-                            let restored = store.restore().map_err(read_error)?;
-                            return Ok(restored.world);
+                        let roots = &entry.commitment.roots;
+                        if roots.evm == hash_of(&body.evm_root)
+                            && roots.etx == hash_of(&body.etx_set_root)
+                            && roots.utxo == hash_of(&body.utxo_root)
+                            && snap.blocks.hash_at(block.number)? == Some(block.hash)
+                        {
+                            return archive
+                                .world(&entry, block.number, &block.hash)
+                                .map_err(read_error);
                         }
                     }
                 }
@@ -1909,18 +1903,18 @@ impl ChainView for ExportView {
         rpc_call::call_cancellable(self, world, block, request, Some(cancel.clone()))
     }
     fn head_events(&self) -> Option<tokio::sync::broadcast::Receiver<Hash>> {
-        self.live.as_ref().map(|l| l.events.subscribe())
+        self.following().map(|l| l.events.subscribe())
     }
     fn removed_logs(
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<Arc<quai_rpc::view::RemovedLogs>>> {
-        self.live.as_ref().map(|l| l.removed.subscribe())
+        self.following().map(|l| l.removed.subscribe())
     }
     fn chain_events(&self) -> Option<tokio::sync::broadcast::Receiver<Hash>> {
-        self.live.as_ref().map(|l| l.chain.subscribe())
+        self.following().map(|l| l.chain.subscribe())
     }
     fn unlock_events(&self) -> Option<tokio::sync::broadcast::Receiver<Arc<Unlocks>>> {
-        self.live.as_ref().map(|l| l.unlocks.subscribe())
+        self.following().map(|l| l.unlocks.subscribe())
     }
     fn rolling_fee_info(&self) -> Option<[U256; 3]> {
         self.node.as_ref().and_then(|n| n.rolling_fees())
@@ -1932,18 +1926,17 @@ impl ChainView for ExportView {
             .unwrap_or_default()
     }
     fn pinned(&self) -> Option<Arc<dyn ChainView>> {
-        self.live.as_ref()?;
+        self.following()?;
         Some(Arc::new(Self {
             chain: self.chain.clone(),
-            snap: self.snap(),
-            live: None,
+            source: ViewSource::Fixed(self.snap()),
             node: self.node.clone(),
             caches: self.caches.clone(),
             blocks: self.blocks.clone(),
             kinds: self.kinds.clone(),
             pool: self.pool.clone(),
             miner: self.miner.clone(),
-            state_dir: self.state_dir.clone(),
+            archive: self.archive.clone(),
             past_reader: self.past_reader.clone(),
         }))
     }
@@ -2515,38 +2508,8 @@ impl ChainView for ExportView {
             .map_err(|e| ViewError::Go(format!("flush export: {e}")))?;
         Ok(true)
     }
-    fn admin_import_chain(&self, file: &str) -> Result<bool, ViewError> {
-        use std::io::Read;
-        let path = Path::new(file);
-        let mut f =
-            File::open(path).map_err(|e| ViewError::Go(format!("open {}: {e}", path.display())))?;
-        let mut magic = [0u8; 8];
-        f.read_exact(&mut magic)
-            .map_err(|e| ViewError::Go(format!("read export header: {e}")))?;
-        if &magic != b"QBLK1\0\0\0" {
-            return Err(ViewError::Go(
-                "unsupported chain export format (expected QBLK1)".into(),
-            ));
-        }
-        let mut len_buf = [0u8; 4];
-        loop {
-            match f.read_exact(&mut len_buf) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(ViewError::Go(format!("read export entry: {e}"))),
-            }
-            let len = u32::from_be_bytes(len_buf) as usize;
-            if len > 16 * 1024 * 1024 {
-                return Err(ViewError::Go("export block exceeds 16 MiB limit".into()));
-            }
-            let mut raw = vec![0u8; len];
-            f.read_exact(&mut raw)
-                .map_err(|e| ViewError::Go(format!("read export block: {e}")))?;
-            let _ = WorkObject::decode_auxiliary(&raw, PINNED_SCHEDULE)
-                .map_err(|e| ViewError::Go(format!("invalid block in export: {e}")))?;
-        }
-        Ok(true)
-    }
+    // Import requires a canonical writer. Keep the trait's explicit
+    // unavailable result on this view instead of reporting a decode as import.
     fn debug_dump_block(
         &self,
         block: &BlockData,

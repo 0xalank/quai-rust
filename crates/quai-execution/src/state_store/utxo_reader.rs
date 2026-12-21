@@ -28,7 +28,7 @@ impl std::fmt::Debug for Reader {
 fn unavailable(v: impl std::fmt::Display) -> ReadError {
     ReadError::Unavailable(v.to_string())
 }
-fn decode(point: OutPoint, raw: &[u8]) -> Result<Utxo, ReadError> {
+pub(super) fn decode(point: OutPoint, raw: &[u8]) -> Result<Utxo, ReadError> {
     if raw.len() < 34 || raw[..34] != point_key(&point) {
         return Err(unavailable("UTXO record key/width"));
     }

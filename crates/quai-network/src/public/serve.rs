@@ -1,7 +1,7 @@
 //! Inbound `/quai/1.0.0` requests.
 //!
-//! go-quai (`p2p/protocol/handler.go`) answers from its database. This node
-//! has no validated store yet, so [`NotFound`] answers every request as
+//! go-quai (`p2p/protocol/handler.go`) answers from its database. Until a
+//! node installs a store, [`NotFound`] answers every request as
 //! go-quai answers for data it does not hold: an empty view or hash of the
 //! requested type, with the request's ID and location. Request types that
 //! go-quai does not answer (AuxPoW templates, or a block hash by hash) get no
@@ -28,6 +28,14 @@ use std::{
 
 /// A source of validated data for answers.
 pub trait Store: Send + Sync {
+    /// Cheap capability check. This must not start a checkpoint export.
+    fn has_checkpoint(&self) -> bool {
+        false
+    }
+    /// Untrusted discovery hints. No peer offer grants checkpoint admission.
+    fn checkpoint(&self, _pin: Option<quai_primitives::Hash>) -> super::checkpoints::Status {
+        super::checkpoints::Status::Unavailable
+    }
     /// The answer to one request, or None when go-quai gives no answer.
     fn answer(&self, request: &QuaiRequestMessage) -> Option<rs::Response>;
 }

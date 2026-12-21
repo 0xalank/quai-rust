@@ -576,6 +576,10 @@ pub(crate) fn follow_with_miner(
     let mut silent_checks = 0u32;
     let mut last_redial: Option<Instant> = None;
     let mut last_catch_up: Option<Instant> = None;
+    // Capture the bulk source's last peer height once. Even a short final
+    // batch may cross contexts or predate the live gossip format. Fetch it
+    // by number through fork choice without waiting for a stall signal.
+    let mut handoff_target = metrics.as_ref().map_or(0, |m| m.peer_head());
     let mut catch_up_target = 0u64;
     let (check_tx, check_rx) = std::sync::mpsc::channel::<Check>();
     let bump = |f: fn(&crate::metrics::Metrics) -> &AtomicU64| {
@@ -672,6 +676,23 @@ pub(crate) fn follow_with_miner(
             Err(RecvTimeoutError::Disconnected) if stop.load(Ordering::Relaxed) => break,
             Err(RecvTimeoutError::Disconnected) => return Err("gossip stopped".into()),
         }
+        let head = processor.tip().map_or(0, |t| t.head().1);
+        if head >= handoff_target {
+            handoff_target = 0;
+        }
+        if (handoff_target > head
+            || catch_up_target.saturating_sub(head) >= crate::divergence::STALL_BLOCKS)
+            && last_catch_up.is_none_or(|t| t.elapsed() >= CATCH_UP_EVERY)
+            && !node.verified_peers().is_empty()
+        {
+            handoff_target = 0;
+            catch_up_target = 0;
+            last_catch_up = Some(Instant::now());
+            catch_up(
+                processor, runtime, &node, catch, stop, log, detector, &mut stats, &metrics,
+                &mut dead,
+            )?;
+        }
         // Don't hold up new heads while waiting for a slow peer. A poll is
         // only a source of candidate blocks, never a fork-choice decision.
         if queue.is_empty() && !ancestors.pending() {
@@ -740,24 +761,20 @@ pub(crate) fn follow_with_miner(
         // No peer in a slot, or none answered two checks in a row: after a
         // sleep or a network change the old connections may be dead (ping
         // closes them); dial the boot peers and walk the DHT again.
-        if (node.verified_peers().is_empty() || silent_checks >= 2)
+        if node.config.policy == quai_network::public::DialPolicy::Public
+            && (node.verified_peers().is_empty() || silent_checks >= 2)
             && last_redial.is_none_or(|t| t.elapsed() >= REDIAL_EVERY)
         {
             last_redial = Some(Instant::now());
             silent_checks = 0;
             log.warn("tip: no peer answers; dialing the boot peers again");
-            runtime.spawn(crate::peers::dial_targets(node.clone(), vec![], true, *log));
-        }
-        let head = processor.tip().map_or(0, |t| t.head().1);
-        if catch_up_target.saturating_sub(head) >= crate::divergence::STALL_BLOCKS
-            && last_catch_up.is_none_or(|t| t.elapsed() >= CATCH_UP_EVERY)
-        {
-            catch_up_target = 0;
-            last_catch_up = Some(Instant::now());
-            catch_up(
-                processor, runtime, &node, catch, stop, log, detector, &mut stats, &metrics,
-                &mut dead,
-            )?;
+            runtime.spawn(crate::peers::dial_targets_for(
+                node.clone(),
+                vec![],
+                catch.genesis,
+                true,
+                *log,
+            ));
         }
         let resumed = ancestors.begin_tick();
         for mut chain in std::iter::once(resumed).chain(queue.into_iter().map(|block| vec![block]))
@@ -956,6 +973,9 @@ pub fn catch_up_from(
                     } => {
                         done.accepted += 1;
                         stats.accepted += 1;
+                        if let Some(m) = metrics {
+                            m.note_peer_head(head.1);
+                        }
                         detector.block_included(hash, number, &uncles);
                         if refused {
                             stats.refused += 1;
@@ -1026,7 +1046,7 @@ fn catch_up(
         "tip: behind the peers at {head}; catching up by number from {}",
         start.1
     ));
-    let mut source = PeerSource::start(
+    let mut source = PeerSource::start_with_resume(
         runtime,
         node.clone(),
         crate::peers::Options {
@@ -1034,14 +1054,17 @@ fn catch_up(
             heads,
             genesis: c.genesis,
             to: None,
+            // Withholding the margin again would strand us at the handoff.
             margin: 0,
             max_peers: c.max_peers,
             inflight: 3,
             peers: vec![],
-            public: true,
+            // Reuse the live connections. The follower owns rediscovery.
+            public: false,
             handoff: true,
         },
         *log,
+        Some(processor.peer_tail()),
     )?;
     let done = catch_up_from(
         processor,

@@ -338,6 +338,76 @@ async fn remote(
     (peer, rx)
 }
 
+#[tokio::test]
+async fn genesis_retry_is_bounded_and_never_retries_a_rejected_response() {
+    // A dropped stream can happen during simultaneous dials. Keep the TCP
+    // connection intact and record each independently framed request.
+    for (drops, valid, requests, expect_verified) in [
+        (1, true, 2, true),
+        (2, true, 2, false),
+        (0, false, 1, false),
+        (1, false, 2, false),
+    ] {
+        let mut config = Config::read_only(DialPolicy::Loopback);
+        config.genesis_check = true;
+        let node = PublicNode::launch(config, identity::Keypair::generate_ed25519()).unwrap();
+        let other = PrivatePeer::bind().await.unwrap();
+        other.enroll(node.id).unwrap();
+        let peer = other.id;
+        let addr = other.address.clone().with_p2p(peer).unwrap();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let seen = attempts.clone();
+        let serve = tokio::spawn(async move {
+            while let Ok(event) = other.next().await {
+                if let PrivateEvent::Stream { mut stream, .. } = event {
+                    let frame = stream.read().await.unwrap();
+                    let Some(Payload::Request(r)) = decode_envelope(&frame).unwrap().payload else {
+                        panic!("expected a genesis query");
+                    };
+                    assert!(matches!(r.data, Some(rq::Data::Number(n)) if n.is_empty()));
+                    assert!(matches!(r.request, Some(rq::Request::BlockHash(_))));
+                    if seen.fetch_add(1, Ordering::SeqCst) < drops {
+                        stream.close().await.unwrap();
+                        continue;
+                    }
+                    let value = if valid {
+                        colosseum_genesis().to_vec()
+                    } else {
+                        vec![9; 32]
+                    };
+                    let msg = QuaiMessage {
+                        payload: Some(Payload::Response(QuaiResponseMessage {
+                            id: r.id,
+                            location: r.location,
+                            response: Some(rs::Response::BlockHash(ProtoHash { value })),
+                        })),
+                    };
+                    stream.write(&msg.encode_to_vec()).await.unwrap();
+                }
+            }
+        });
+        node.dial(addr).await.unwrap();
+        let verified = wait(&node, 10, |e| match e {
+            Event::Verified { peer: p } if p == peer => Some(true),
+            Event::Banned { peer: p, .. } if p == peer => Some(false),
+            _ => None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(verified, expect_verified);
+        assert_eq!(node.verified_peers().contains(&peer), expect_verified);
+        assert_eq!(attempts.load(Ordering::SeqCst), requests);
+        assert_eq!(
+            node.stats().await.unwrap().genesis_checks,
+            if verified { (1, 0) } else { (0, 1) }
+        );
+        serve.abort();
+        if let Err(e) = serve.await {
+            assert!(e.is_cancelled(), "{e}");
+        }
+    }
+}
+
 struct Setup {
     node: PublicNode,
     good: Arc<PrivatePeer>,
@@ -819,4 +889,128 @@ fn relay_cap_slice_validator_and_peer_scoring_defaults() {
     assert!(thresholds.gossip_threshold >= thresholds.graylist_threshold);
     assert!(params.decay_interval > Duration::ZERO);
     let _ = gossip::topic_score_params();
+}
+
+/// None of the joiner's initial addresses point at the provider. A third
+/// libp2p node supplies the DHT and knows nothing about Quai checkpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_provider_is_discoverable_through_a_private_dht() {
+    use checkpoints::{Offer, Status};
+    let genesis = colosseum_genesis();
+    let key = checkpoints::provider_key(genesis, [0, 0]);
+    assert_ne!(key, checkpoints::provider_key(genesis, [0, 1]));
+    assert_ne!(key, checkpoints::provider_key([9; 32], [0, 0]));
+    const OFFER: Offer = Offer {
+        height: 12,
+        block: [1; 32],
+        pin: [2; 32],
+    };
+    struct Fixture(bool);
+    impl serve::Store for Fixture {
+        fn has_checkpoint(&self) -> bool {
+            self.0
+        }
+        fn checkpoint(&self, pin: Option<Hash>) -> Status {
+            if self.0 && pin.is_none_or(|p| p == OFFER.pin) {
+                Status::Ready(OFFER)
+            } else {
+                Status::Unavailable
+            }
+        }
+        fn answer(&self, r: &QuaiRequestMessage) -> Option<rs::Response> {
+            match r.request.as_ref()? {
+                rq::Request::BlockHash(_) => Some(rs::Response::BlockHash(ProtoHash {
+                    value: colosseum_genesis().to_vec(),
+                })),
+                _ => None,
+            }
+        }
+    }
+    async fn start(provide: bool, server: bool) -> (PublicNode, Multiaddr) {
+        let mut config = Config::read_only(DialPolicy::Loopback);
+        config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        config.genesis_check = true;
+        config.serve = true;
+        config.provide = provide;
+        config.kad_server_when_reachable = server;
+        let node = PublicNode::launch(config, identity::Keypair::generate_ed25519()).unwrap();
+        node.serve_from(Arc::new(Fixture(false)));
+        let addr = wait(&node, 10, |e| {
+            if let Event::ListenAddr(a) = e {
+                Some(a)
+            } else {
+                None
+            }
+        })
+        .await
+        .unwrap();
+        (node, addr)
+    }
+    let (seed, addr) = start(false, true).await;
+    seed.command(|tx| Command::ReachableLoopback(addr.clone(), tx))
+        .await
+        .unwrap();
+    async fn connect(node: &PublicNode, seed: &PublicNode, addr: &Multiaddr) {
+        node.dial(addr.clone().with_p2p(seed.id).unwrap())
+            .await
+            .unwrap();
+        wait(node, 15, |e| {
+            matches!(e,Event::Verified{peer} if peer==seed.id).then_some(())
+        })
+        .await
+        .unwrap();
+        node.kad_add(seed.id, addr.clone()).await.unwrap();
+    }
+    // Start the joiner only after publication so it cannot be found during
+    // the provider's initial DHT walk. Only the directory is a KAD server.
+    let (provider, provider_addr) = start(true, false).await;
+    connect(&provider, &seed, &addr).await;
+    assert!(provider.stats().await.unwrap().provided.is_empty());
+    provider.serve_from(Arc::new(Fixture(true)));
+    provider
+        .command(|tx| Command::ReachableLoopback(provider_addr, tx))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !provider
+            .stats()
+            .await
+            .unwrap()
+            .provided
+            .iter()
+            .any(|p| p == "zone/state-checkpoints")
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (joiner, _) = start(false, false).await;
+    connect(&joiner, &seed, &addr).await;
+    assert!(!joiner.is_connected(&provider.id));
+    joiner.find_checkpoint_peers().await.unwrap();
+    joiner.find_checkpoint_peers().await.unwrap();
+    wait(&joiner, 30, |e| {
+        matches!(e,Event::Verified{peer} if peer==provider.id).then_some(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(joiner.stats().await.unwrap().provider_walks, 1);
+    assert!(joiner.stats().await.unwrap().provider_dials > 0);
+    assert_eq!(
+        joiner.checkpoint_from(provider.id, None).await.unwrap(),
+        Status::Ready(OFFER)
+    );
+    assert_eq!(
+        joiner.checkpoint_from(seed.id, None).await.unwrap(),
+        Status::Unavailable
+    );
+    provider.serve_from(Arc::new(Fixture(false)));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !provider.stats().await.unwrap().provided.is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

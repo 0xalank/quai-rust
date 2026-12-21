@@ -375,6 +375,52 @@ impl Workspace<'_, '_> {
         self.roots.insert(name.to_vec(), root);
         Ok(())
     }
+    /// Extend a complete, verified copy with only the missing subtrees.
+    /// Descendants of a present hash were already copied at the initial
+    /// version or in an earlier committed step. New paths carry their
+    /// secure-trie nibble depth just as they do in the initial copy.
+    fn copy_missing(
+        &mut self,
+        source: &impl ReadNodes,
+        roots: impl Iterator<Item = Hash>,
+        poll: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let empty = mpt::empty_root();
+        let mut pending = Vec::new();
+        let mut visited = 0usize;
+        for root in roots.filter(|r| *r != empty) {
+            pending.push((root, 0));
+            while let Some((hash, depth)) = pending.pop() {
+                if visited.is_multiple_of(512) {
+                    poll()?;
+                }
+                visited += 1;
+                if let Some(existing) = self.nodes.get(hash.as_slice()).map_err(bad)? {
+                    let raw = existing.value();
+                    need(
+                        raw.len() <= mpt::MAX_NODE_BYTES
+                            && quai_primitives::transaction::keccak(raw) == hash,
+                        "changed state copy references invalid node",
+                    )?;
+                    mpt::inspect_node(raw, depth, |_, _| {}, |_| Ok(())).map_err(bad)?;
+                    continue;
+                }
+                let raw = source
+                    .get_node(&hash)
+                    .map_err(bad)?
+                    .ok_or_else(|| bad(mpt::Error::Missing(hash)))?;
+                // write_node rehashes the bytes. A malformed link or any
+                // cancellation rolls back this version's entire transaction.
+                if write_node(self.nodes, hash, &raw).map_err(bad)? {
+                    self.stats.nodes += 1;
+                    self.stats.bytes += raw.len();
+                }
+                mpt::inspect_node(&raw, depth, |h, d| pending.push((h, d)), |_| Ok(()))
+                    .map_err(bad)?;
+            }
+        }
+        Ok(())
+    }
     fn finish(mut self) -> io::Result<(BTreeMap<Vec<u8>, Hash>, mpt::Batch)> {
         for (name, trie) in std::mem::take(&mut self.changed) {
             let root = self.persist_trie(&trie)?;
@@ -424,6 +470,32 @@ pub struct Snapshot {
     version: Arc<Version>,
     headers: Mutex<HeaderCache>,
 }
+
+/// A version's content-addressed data without a writer lease or long-lived
+/// read transaction. Redb may reclaim pages between network requests.
+#[derive(Clone)]
+pub struct BlobReader {
+    db: Arc<Database>,
+    code: Hash,
+}
+impl BlobReader {
+    pub fn get(&self, hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+        let read = self.db.begin_read().map_err(bad)?;
+        let nodes = read.open_table(NODES).map_err(bad)?;
+        let source = Nodes(&nodes);
+        let value = match source.get_node(hash).map_err(bad)? {
+            Some(raw) => Some(raw),
+            None => Trie::from_root(self.code).get(&source, hash).map_err(bad)?,
+        };
+        if let Some(raw) = &value {
+            need(
+                quai_primitives::transaction::keccak(raw) == *hash,
+                "peer blob hash",
+            )?;
+        }
+        Ok(value)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Commit {
     pub version: Version,
@@ -431,7 +503,47 @@ pub struct Commit {
     pub selected: bool,
 }
 impl StateDatabase {
+    /// Read a specific version header from a stopped store. The database is
+    /// never created, recovered, migrated, or selected by this operation.
+    pub fn read_version(
+        path: &Path,
+        profile: Hash,
+        id: Hash,
+        metadata: &[u8],
+    ) -> io::Result<Version> {
+        need(
+            path.symlink_metadata()?.is_file(),
+            "state database file type",
+        )?;
+        let db = redb::ReadOnlyDatabase::open(path).map_err(bad)?;
+        let read = db.begin_read().map_err(bad)?;
+        let version = table_version(&read.open_table(VERSIONS).map_err(bad)?, profile, id)?;
+        need(
+            digest(metadata) == version.metadata_digest,
+            "version metadata digest",
+        )?;
+        let payloads = read.open_table(PAYLOADS).map_err(bad)?;
+        need(
+            payloads
+                .get(version.metadata_digest.as_slice())
+                .map_err(bad)?
+                .is_some_and(|v| v.value() == metadata),
+            "state version metadata",
+        )?;
+        Ok(version)
+    }
     pub fn open(path: &Path, profile: Hash) -> io::Result<Self> {
+        Self::open_with_cache(path, profile, 64 << 20)
+    }
+
+    /// A bootstrap visits every branch in hash order, then walks the same
+    /// database again to check execution. This temporary cache is released
+    /// before the installed state reopens with the normal node budget.
+    pub fn open_for_import(path: &Path, profile: Hash) -> io::Result<Self> {
+        Self::open_with_cache(path, profile, 256 << 20)
+    }
+
+    fn open_with_cache(path: &Path, profile: Hash, cache: usize) -> io::Result<Self> {
         match fs::symlink_metadata(path) {
             Ok(m) => need(
                 m.is_file() && !m.file_type().is_symlink(),
@@ -477,7 +589,7 @@ impl StateDatabase {
             database
         } else {
             let mut builder = Database::builder();
-            builder.set_cache_size(64 << 20);
+            builder.set_cache_size(cache);
             Arc::new(builder.create(path).map_err(bad)?)
         };
         #[cfg(unix)]
@@ -562,6 +674,46 @@ impl StateDatabase {
         )?;
         Ok(())
     }
+    /// Read a partial, unselected download. Callers rehash these bytes before
+    /// interpreting them. A version can only be installed by commit_prepared.
+    pub fn staged_node(&self, hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+        let read = self.db.begin_read().map_err(bad)?;
+        let nodes = read.open_table(NODES).map_err(bad)?;
+        Nodes(&nodes).get_node(hash).map_err(bad)
+    }
+
+    /// Stage immutable hash-addressed blobs in a fresh database only. There
+    /// is deliberately no version, block mapping, or head until the caller
+    /// has traversed the entire authenticated graph. Persist the caller's
+    /// coalesced batch so a process crash cannot lose the entire transfer.
+    pub fn stage_nodes(&self, entries: &[(Hash, Vec<u8>)]) -> io::Result<()> {
+        self.check_file()?;
+        let mut write = self.db.begin_write().map_err(bad)?;
+        write.set_durability(Durability::Immediate).map_err(bad)?;
+        {
+            need(
+                write
+                    .open_table(VERSIONS)
+                    .map_err(bad)?
+                    .is_empty()
+                    .map_err(bad)?,
+                "cannot stage into a versioned state database",
+            )?;
+            let mut nodes = write.open_table(NODES).map_err(bad)?;
+            for (hash, raw) in entries {
+                need(
+                    !raw.is_empty()
+                        && raw.len() <= mpt::MAX_NODE_BYTES
+                        && quai_primitives::transaction::keccak(raw) == *hash,
+                    "staged node hash/width",
+                )?;
+                // A torn cache entry may be replaced before the first version.
+                nodes.insert(hash.as_slice(), raw.as_slice()).map_err(bad)?;
+            }
+        }
+        write.commit().map_err(bad)
+    }
+
     pub fn head(&self) -> io::Result<Option<Hash>> {
         self.check_file()?;
         let read = self.db.begin_read().map_err(bad)?;
@@ -787,6 +939,19 @@ impl StateDatabase {
         extra_roots: &[Hash],
         dest: &Path,
     ) -> io::Result<CopyStats> {
+        self.copy_version_with_poll(id, extra_roots, dest, || Ok(()))
+    }
+    /// Copy an immutable version while the writer continues to append. Check
+    /// cancellation and resource availability between bounded batches. An
+    /// error never publishes the staging database as the selected store.
+    pub fn copy_version_with_poll(
+        &self,
+        id: Hash,
+        extra_roots: &[Hash],
+        dest: &Path,
+        mut poll: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<CopyStats> {
+        poll()?;
         self.check_file()?;
         match fs::symlink_metadata(dest) {
             Ok(_) => return Err(bad("copy destination exists")),
@@ -815,6 +980,9 @@ impl StateDatabase {
             let mut keep_blocks = std::collections::HashSet::new();
             let mut cursor = Some(version.clone());
             while let Some(v) = cursor {
+                if keep_versions.len() % 1024 == 0 {
+                    poll()?;
+                }
                 if !keep_versions.insert(v.id) {
                     break;
                 }
@@ -826,7 +994,10 @@ impl StateDatabase {
             }
             {
                 let mut out = write.open_table(VERSIONS).map_err(bad)?;
-                for entry in versions.iter().map_err(bad)? {
+                for (i, entry) in versions.iter().map_err(bad)?.enumerate() {
+                    if i % 1024 == 0 {
+                        poll()?;
+                    }
                     let (k, v) = entry.map_err(bad)?;
                     let key_ok = k
                         .value()
@@ -841,7 +1012,10 @@ impl StateDatabase {
             }
             {
                 let mut out = write.open_table(BLOCKS).map_err(bad)?;
-                for entry in blocks.iter().map_err(bad)? {
+                for (i, entry) in blocks.iter().map_err(bad)?.enumerate() {
+                    if i % 1024 == 0 {
+                        poll()?;
+                    }
                     let (k, v) = entry.map_err(bad)?;
                     let keep = k
                         .value()
@@ -872,19 +1046,19 @@ impl StateDatabase {
         // Phase 2: Stream reachable trie nodes in bounded write batches so large
         // state compactions do not hold the entire live trie in dirty RAM pages.
         {
-            let copier = BatchedCopier::new(Nodes(&source), &target);
-            for root in version.roots.values().chain(extra_roots) {
-                Trie::from_root(*root)
-                    .visit_leaves(&copier, usize::MAX, usize::MAX, &mut |_, _| Ok(()))
-                    .map_err(bad)?;
-            }
-            copier.flush().map_err(bad)?;
-            stats.nodes = copier.nodes.get();
-            stats.bytes = copier.bytes.get();
+            let mut copier = BatchedCopier::new(Nodes(&source), &target);
+            copier.copy(
+                version.roots.values().chain(extra_roots).copied(),
+                &mut poll,
+            )?;
+            stats.nodes = copier.nodes;
+            stats.bytes = copier.bytes;
         }
         // Phase 3: Durable commit of META (`schema`, `profile`, `head`) seals
         // the compacted database atomically.
         {
+            poll()?;
+            self.check_file()?;
             let mut write = target.begin_write().map_err(bad)?;
             write.set_durability(Durability::Immediate).map_err(bad)?;
             {
@@ -899,6 +1073,49 @@ impl StateDatabase {
         }
         Ok(stats)
     }
+
+    /// Advance a private staging copy by one committed source version. The
+    /// caller supplies changed child trie roots embedded inside leaf values
+    /// (e.g. contract storage). The source can have advanced arbitrarily far
+    /// past `id`. Never follow a moving head or keep old read transactions
+    /// alive while waiting for the next commit.
+    pub fn advance_copy(
+        &self,
+        source: &Self,
+        parent: Hash,
+        id: Hash,
+        extra_roots: &[Hash],
+        mut poll: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<CopyStats> {
+        poll()?;
+        need(
+            self.profile == source.profile,
+            "state copy profile mismatch",
+        )?;
+        let snap = source.snapshot(Some(id))?;
+        let v = snap.version();
+        need(v.parent == Some(parent), "state copy parent mismatch")?;
+        let metadata = snap.metadata()?;
+        let nodes = snap.read.open_table(NODES).map_err(bad)?;
+        let step = self.commit_prepared(Some(parent), Some(parent), v.block, true, |w| {
+            w.copy_missing(
+                &Nodes(&nodes),
+                v.roots.values().chain(extra_roots).copied(),
+                &mut poll,
+            )?;
+            for (name, root) in &v.roots {
+                w.attach_root(name, *root)?;
+            }
+            poll()?;
+            Ok(metadata)
+        })?;
+        need(step.version == *v, "state copy version mismatch")?;
+        Ok(CopyStats {
+            versions: 1,
+            nodes: step.new_nodes.nodes as u64,
+            bytes: step.new_nodes.bytes as u64,
+        })
+    }
 }
 /// What `StateDatabase::copy_version` wrote.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -908,34 +1125,81 @@ pub struct CopyStats {
     pub bytes: u64,
 }
 const COPY_BATCH_NODES: usize = 16_384;
+const COPY_BATCH_BYTES: usize = 8 << 20;
+const COPY_QUEUE_LIMIT: usize = 16 * COPY_BATCH_NODES;
 struct BatchedCopier<'r, S> {
     source: Nodes<'r, S>,
     target: &'r Database,
-    pending: std::cell::RefCell<Vec<(Hash, Vec<u8>)>>,
-    nodes: std::cell::Cell<u64>,
-    bytes: std::cell::Cell<u64>,
+    pending: Vec<(Hash, Vec<u8>)>,
+    buffered: usize,
+    nodes: u64,
+    bytes: u64,
 }
-impl<'r, S> BatchedCopier<'r, S> {
+impl<'r, S: ReadableTable<&'static [u8], &'static [u8]>> BatchedCopier<'r, S> {
     fn new(source: Nodes<'r, S>, target: &'r Database) -> Self {
         Self {
             source,
             target,
-            pending: std::cell::RefCell::new(Vec::with_capacity(COPY_BATCH_NODES.min(1024))),
-            nodes: std::cell::Cell::new(0),
-            bytes: std::cell::Cell::new(0),
+            pending: Vec::new(),
+            buffered: 0,
+            nodes: 0,
+            bytes: 0,
         }
     }
-    fn flush(&self) -> Result<(), mpt::Error> {
-        let batch = {
-            let mut pending = self
-                .pending
-                .try_borrow_mut()
-                .map_err(|_| mpt::Error::Invalid("node copy reentry"))?;
-            if pending.is_empty() {
-                return Ok(());
+    /// The B-tree stores nodes in content hash order. Group both reads and
+    /// writes by that key. Each link carries its secure-trie nibble depth, so
+    /// a hash used at two different depths still has to pass both checks.
+    fn copy(
+        &mut self,
+        roots: impl Iterator<Item = Hash>,
+        poll: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut queue = Vec::new();
+        let mut batch = Vec::new();
+        let empty = mpt::empty_root();
+        let mut roots = roots.filter(|r| *r != empty).map(|r| (r, 0usize));
+        loop {
+            poll()?;
+            if queue.is_empty() {
+                queue.extend(roots.by_ref().take(COPY_BATCH_NODES));
+                if queue.is_empty() {
+                    return self.flush().map_err(bad);
+                }
             }
-            std::mem::take(&mut *pending)
-        };
+            // One node can add at most 16 hashed links (inline encodings
+            // are shorter than a hash). At the limit fall back to ordinary
+            // depth-first traversal. It adds at most 15 siblings per level
+            // for the remaining 64 nibbles, independent of the state size.
+            let room = COPY_QUEUE_LIMIT.saturating_sub(queue.len());
+            let len = COPY_BATCH_NODES.min(queue.len()).min((room / 15).max(1));
+            batch.extend(queue.drain(queue.len() - len..));
+            batch.sort_unstable();
+            batch.dedup();
+            for (hash, depth) in batch.drain(..) {
+                let raw = self
+                    .source
+                    .get_node(&hash)
+                    .map_err(bad)?
+                    .ok_or_else(|| bad(mpt::Error::Missing(hash)))?;
+                if quai_primitives::transaction::keccak(&raw) != hash {
+                    return Err(bad(mpt::Error::Invalid("persisted node hash/bytes")));
+                }
+                mpt::inspect_node(&raw, depth, |child, at| queue.push((child, at)), |_| Ok(()))
+                    .map_err(bad)?;
+                self.buffered += raw.len();
+                self.pending.push((hash, raw));
+                if self.pending.len() >= COPY_BATCH_NODES || self.buffered >= COPY_BATCH_BYTES {
+                    poll()?;
+                    self.flush().map_err(bad)?;
+                }
+            }
+        }
+    }
+    fn flush(&mut self) -> Result<(), mpt::Error> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.pending.sort_unstable_by_key(|(hash, _)| *hash);
         let mut write = self
             .target
             .begin_write()
@@ -947,36 +1211,17 @@ impl<'r, S> BatchedCopier<'r, S> {
             let mut table = write
                 .open_table(NODES)
                 .map_err(|e| mpt::Error::Backend(e.to_string()))?;
-            for (hash, raw) in batch {
+            for (hash, raw) in self.pending.drain(..) {
                 if write_node(&mut table, hash, &raw)? {
-                    self.nodes.set(self.nodes.get() + 1);
-                    self.bytes.set(self.bytes.get() + raw.len() as u64);
+                    self.nodes += 1;
+                    self.bytes += raw.len() as u64;
                 }
             }
         }
+        self.buffered = 0;
         write
             .commit()
             .map_err(|e| mpt::Error::Backend(e.to_string()))
-    }
-}
-impl<S: ReadableTable<&'static [u8], &'static [u8]>> ReadNodes for BatchedCopier<'_, S> {
-    fn get_node(&self, hash: &Hash) -> Result<Option<Vec<u8>>, mpt::Error> {
-        let raw = self
-            .source
-            .get_node(hash)?
-            .ok_or(mpt::Error::Missing(*hash))?;
-        let should_flush = {
-            let mut pending = self
-                .pending
-                .try_borrow_mut()
-                .map_err(|_| mpt::Error::Invalid("node copy reentry"))?;
-            pending.push((*hash, raw.clone()));
-            pending.len() >= COPY_BATCH_NODES
-        };
-        if should_flush {
-            self.flush()?;
-        }
-        Ok(Some(raw))
     }
 }
 impl Snapshot {
@@ -1019,6 +1264,12 @@ impl Snapshot {
     }
     pub fn version(&self) -> &Version {
         &self.version
+    }
+    pub fn blob_reader(&self) -> BlobReader {
+        BlobReader {
+            db: self._database.clone(),
+            code: self.root(b"code"),
+        }
     }
     pub fn metadata(&self) -> io::Result<Vec<u8>> {
         let payloads = self.read.open_table(PAYLOADS).map_err(bad)?;
@@ -1242,6 +1493,207 @@ mod tests {
         drop(pinned);
         drop(db);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_version_preserves_every_reachable_byte_across_batches_and_rechecks_paths() {
+        let dir = dir();
+        let db = StateDatabase::open(&dir.join("source.redb"), id(77)).unwrap();
+        let mut storage = Hash::default();
+        let v = db
+            .commit(None, None, id(1), b"only", true, |w| {
+                let mut child = Trie::default();
+                for i in 0..(COPY_BATCH_NODES + 48) {
+                    let key = (i as u64).to_be_bytes();
+                    w.put(b"accounts", &key, &id(i as u64))?;
+                    if i < 256 {
+                        w.update_trie(&mut child, &key, &key)?;
+                    }
+                }
+                storage = w.persist_trie(&child)?;
+                w.put(b"accounts", b"storage", &storage)
+            })
+            .unwrap()
+            .version;
+        let dest = dir.join("copy.redb");
+        let mut polls = 0;
+        let aborted = dir.join("cancelled.redb");
+        let result = db.copy_version_with_poll(v.id, &[storage], &aborted, || {
+            polls += 1;
+            if polls >= 6 {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(db.head().unwrap(), Some(v.id));
+        let stats = db
+            .copy_version(v.id, &[storage, mpt::empty_root(), storage], &dest)
+            .unwrap();
+        assert!(stats.nodes > COPY_BATCH_NODES as u64);
+        let mut links = Vec::new();
+        {
+            let copied = StateDatabase::open(&dest, id(77)).unwrap();
+            let read = db.db.begin_read().unwrap();
+            let src = read.open_table(NODES).unwrap();
+            let other = copied.db.begin_read().unwrap();
+            let dst = other.open_table(NODES).unwrap();
+            // The source has exactly one version and one separate storage
+            // trie. No unreachable intermediate versions are in this table.
+            assert_eq!(stats.nodes, src.len().unwrap());
+            assert_eq!(stats.nodes, dst.len().unwrap());
+            let mut bytes = 0;
+            for (l, r) in src.iter().unwrap().zip(dst.iter().unwrap()) {
+                let ((lk, lv), (rk, rv)) = (l.unwrap(), r.unwrap());
+                assert_eq!(lk.value(), rk.value());
+                assert_eq!(lv.value(), rv.value());
+                bytes += lv.value().len() as u64;
+            }
+            assert_eq!(stats.bytes, bytes);
+            let root = v.roots.get(b"accounts".as_slice()).unwrap();
+            let raw = src.get(root.as_slice()).unwrap().unwrap();
+            mpt::inspect_node(raw.value(), 0, |h, _| links.push(h), |_| Ok(())).unwrap();
+        }
+        // A valid subtree cannot be silently deduplicated as an extra root
+        // at the wrong depth. The leaf paths would have the wrong length.
+        let child = links[0];
+        assert!(db
+            .copy_version(v.id, &[storage, child], &dir.join("depth.redb"))
+            .is_err());
+        let damage = db.db.begin_write().unwrap();
+        {
+            let mut nodes = damage.open_table(NODES).unwrap();
+            let other = nodes
+                .get(links[1].as_slice())
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_vec();
+            nodes.insert(child.as_slice(), other.as_slice()).unwrap();
+        }
+        damage.commit().unwrap();
+        assert!(db
+            .copy_version(v.id, &[storage], &dir.join("corrupt.redb"))
+            .is_err());
+        let missing = db.db.begin_write().unwrap();
+        missing
+            .open_table(NODES)
+            .unwrap()
+            .remove(child.as_slice())
+            .unwrap();
+        missing.commit().unwrap();
+        assert!(db
+            .copy_version(v.id, &[storage], &dir.join("missing.redb"))
+            .is_err());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn advance_copy_is_atomic_and_pinned_to_the_requested_parent_and_version() {
+        let d = dir();
+        let source = StateDatabase::open(&d.join("source.redb"), id(77)).unwrap();
+        let g = genesis(&source);
+        let first = source
+            .commit(Some(g), Some(g), id(1), b"one", true, |w| {
+                w.put(b"accounts", b"alice", b"unchanged")?;
+                w.put(b"accounts", b"bob", b"old")
+            })
+            .unwrap()
+            .version;
+        let path = d.join("copy.redb");
+        source.copy_version(first.id, &[], &path).unwrap();
+        let mirror = StateDatabase::open(&path, id(77)).unwrap();
+        let mut storage = [0; 32];
+        let second = source
+            .commit(Some(first.id), Some(first.id), id(2), b"two", true, |w| {
+                let mut t = Trie::default();
+                w.update_trie(&mut t, b"slot", b"changed")?;
+                storage = w.persist_trie(&t)?;
+                w.put(b"accounts", b"bob", &storage)
+            })
+            .unwrap()
+            .version;
+        let third = source
+            .commit(
+                Some(second.id),
+                Some(second.id),
+                id(3),
+                b"three",
+                true,
+                |w| w.put(b"accounts", b"bob", b"old"),
+            )
+            .unwrap()
+            .version;
+        let wrong = StateDatabase::open(&d.join("other.redb"), id(78)).unwrap();
+        assert!(wrong
+            .advance_copy(&source, first.id, second.id, &[storage], || Ok(()))
+            .is_err());
+        assert!(mirror
+            .advance_copy(&source, first.id, third.id, &[], || Ok(()))
+            .is_err());
+        assert!(mirror
+            .advance_copy(&source, second.id, third.id, &[], || Ok(()))
+            .is_err());
+        // Interrupt after traversing the changed paths but before publishing.
+        let mut polls = 0;
+        let interrupted = mirror.advance_copy(&source, first.id, second.id, &[storage], || {
+            polls += 1;
+            if polls == 3 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let advance = || mirror.advance_copy(&source, first.id, second.id, &[storage], || Ok(()));
+        // Missing or damaged child data must not advance the mirror, even if
+        // the named root and the source version metadata are both valid.
+        let key = storage.as_slice();
+        let tx = source.db.begin_write().unwrap();
+        let raw = tx
+            .open_table(NODES)
+            .unwrap()
+            .remove(key)
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec();
+        tx.commit().unwrap();
+        assert!(advance().is_err());
+        for bytes in [b"bad".as_slice(), raw.as_slice()] {
+            let tx = source.db.begin_write().unwrap();
+            tx.open_table(NODES).unwrap().insert(key, bytes).unwrap();
+            tx.commit().unwrap();
+            if bytes != raw {
+                assert!(advance().is_err());
+            }
+        }
+        assert_eq!(mirror.head().unwrap(), Some(first.id));
+        assert!(mirror.snapshot(Some(second.id)).is_err());
+        assert!(mirror
+            .snapshot(None)
+            .unwrap()
+            .get_at(storage, b"slot")
+            .is_err());
+        assert!(advance().unwrap().nodes > 0);
+        let snap = mirror.snapshot(None).unwrap();
+        assert_eq!(snap.version(), &second);
+        assert_eq!(snap.metadata().unwrap(), b"two");
+        assert_eq!(
+            snap.get_at(storage, b"slot").unwrap(),
+            Some(b"changed".to_vec())
+        );
+        assert_eq!(
+            snap.get(b"accounts", b"alice").unwrap(),
+            Some(b"unchanged".to_vec())
+        );
+        assert!(advance().is_err());
+        let again = mirror
+            .advance_copy(&source, second.id, third.id, &[], || Ok(()))
+            .unwrap();
+        assert_eq!(again.nodes, 0);
+        assert_eq!(mirror.snapshot(None).unwrap().version(), &third);
+        drop((snap, mirror, source, wrong));
+        fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn copy_version_keeps_one_version_and_prunes_the_nodes_others_alone_reach() {

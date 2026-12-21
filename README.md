@@ -72,6 +72,96 @@ The main node binary is `target/release/quai-node`.
 
 Supported `--network` values: `colosseum` (default), `garden`, `orchard`, `lighthouse`, `local`.
 
+### Compact Full sync
+
+`run --compact` keeps current execution state and a recent block window.
+It executes from genesis by default. Use a dedicated data directory for
+each network and slice.
+
+```sh
+./target/release/quai-node run --network colosseum --slice 0-0 \
+  --datadir "$HOME/.quai-compact" --compact
+```
+
+The compact profiles schedule three things independently during forward sync.
+
+| Option | Default in zone blocks | Work |
+| --- | ---: | --- |
+| `--commit-every` | 500 | Write execution changes and lookback history. |
+| `--checkpoint-every` | 2,000 | Publish a restart point after flushing the stores. |
+| `--compact-every` | 8,000 | At an eligible checkpoint, begin copying live state if the active file is at least this old. |
+
+The corresponding TOML keys are `sync.commit_every`, `sync.checkpoint_every`
+and `sync.compact_every`. A stateful replay or ordinary full node can opt
+in with `--compact-every N`. Archives retain historical versions.
+
+One background worker copies a fixed version, follows subsequent commits
+and verifies the resulting roots before switching files. Execution can
+continue on the original store if the copy fails or falls behind. Leave
+room for both files, recent history and state growth. On Unix the worker
+checks for a 10 GiB reserve beyond the source file size before copying.
+Other writes can still consume space. The recent block window can grow
+between checkpoints to preserve recovery. A checkpoint can refer to an
+older state filename. Stop the node and back up the entire data directory
+together.
+
+During the transition to live blocks the node fills missing ancestry and
+probes connected peers even when announcements go quiet. The live
+checkpoint tracks the base of the reorganization window. A restart
+rechecks the recent suffix. Use the RPC block height and timestamp to
+judge progress.
+
+### Start from a peer checkpoint
+
+Stateful nodes can serve committed state over their existing peer
+connections, including while syncing. Public discovery advertises
+provider identities and network addresses. Light and stateless nodes
+cannot supply execution state.
+
+**A peer start trusts the history through one exact checkpoint.** A list
+of peers agreeing on a block cannot authenticate all Qi outputs and pending
+schedules. Verify the manifest pin independently or continue from genesis.
+
+1. On an independently replayed, stopped node, compute the pin for the
+   latest checkpoint. The command refuses shadow and peer-started histories.
+
+   ```sh
+   ./target/release/quai-node state-pin --network colosseum --slice 0-0 \
+     --datadir /path/to/independent-node
+   ```
+
+2. Resume the provider. On the receiver, list available offers. Compare
+   network, slice, genesis, height, block and pin with the independent record.
+
+   ```sh
+   ./target/release/quai-node run --network colosseum --slice 0-0 --compact \
+     --state-bootstrap list
+   ```
+
+3. Set `PIN` to the independently verified 32-byte manifest hash with its
+   `0x` prefix. Start in a fresh directory and supply the same pin on
+   every restart. Never pipe a discovery reply directly into this command.
+
+   ```sh
+   ./target/release/quai-node run --network colosseum --slice 0-0 --compact \
+     --datadir "$HOME/.quai-peer" --state-bootstrap "${PIN:?Set a verified pin}"
+   ```
+
+The receiver checks the chain at the pivot before transfer and installation.
+It fetches trie nodes, code and history by hash, checks retained proofs,
+execution roots, Qi membership and pending schedules, then reopens the
+staged database before an atomic install. The receiver rebuilds its own
+Qi address index. History before the checkpoint remains unavailable.
+Archives require a full history and refuse this mode.
+
+Keep enough free space for staging, local databases and a 10 GiB reserve.
+Retry an interrupted download with the same command. The receiver rechecks
+cached data and can switch providers. Peers still need to retain all later
+blocks. Use an authorized local `admin_nodeInfo.stateBootstrap` query to
+inspect progress and the original trust decision. See the
+[checkpoint protocol](crates/quai-node/src/peer_state/mod.rs) and
+[import checks](crates/quai-node/src/processor/peer.rs).
+
 ### Run a compact mining node
 
 `--compact-miner` enables stateful mining and keeps 256 recent canonical blocks by default. `--compact` keeps 1,000 and requires a separate mining option such as `--stratum`. Both use the same execution and share validation rules. Replace the example coinbase with your own address. This example listens on loopback.
@@ -183,9 +273,24 @@ By default, HTTP and WebSocket expose only safe public namespaces (`quai`, `eth`
 
 Use `--pow-dag auto` or `--pow-dag full` to build the in-memory PoW dataset when sufficient RAM is available.
 
+### Offline wallet and contract tests
+
+Use chain 1337 in a fresh, disposable directory. The example credits a
+test address with 1,000,000 local QUAI in block one. Repeat `--dev-fund`
+for more accounts in the same slice. Only a standalone local chain with
+public discovery disabled and no peers accepts this flag. Omit it on
+restart. Subsequent blocks are driven by pending transactions.
+
+```sh
+data=$(mktemp -d)
+./target/release/quai-node run --network local --no-public --compact \
+  --datadir "$data" --rpc-listen off --metrics-listen off --ipc-path "$data/quai.ipc" \
+  --dev-fund 0x0011223344556677889900112233445566778899
+```
+
 ### Configuration File (`--config`)
 
-All `run` options can be supplied via a TOML configuration file (CLI flags override file values):
+CLI flags override file values. The following example covers common `run` options.
 
 ```toml
 datadir = "/var/lib/quai-node"
@@ -214,6 +319,7 @@ archive = false
 index_address_utxos = false
 checkpoint_every = 10000
 commit_every = 1000
+# compact_every = 8000
 
 [p2p]
 relay_service = false
@@ -278,6 +384,26 @@ python3 scripts/count_panics.py crates/*/src
 Workspace crates forbid unsafe code in every target. The fuzz tests and
 profiling examples use a separate, unpublished allocator in
 `crates/test-support/alloc-metrics`. It is a development dependency only.
+
+### Offline peer transfer checks
+
+The standard release suite uses the checked-in export and loopback peers.
+The larger tests require a stopped Colosseum data copy with a checkpoint,
+its state file, `past.redb` and `blocks.redb` containing at least 103 later
+post-KawPoW blocks. The tests use temporary destination directories.
+
+```sh
+QUAI_PEER_STATE_FIXTURE=/absolute/path/to/offline-copy \
+  cargo test --release --locked -p quai-node --lib --test peer_state local_colosseum_ \
+  -- --ignored --test-threads=1
+```
+
+A separate handoff test uses a Colosseum QEX1 export through height 151.
+
+```sh
+QUAI_TIP_EXPORT=/absolute/path/to/qex1 \
+  cargo test --release --locked -p quai-node --test peer_state tip_handoff -- --ignored
+```
 
 ### Quais.js SDK Acceptance
 

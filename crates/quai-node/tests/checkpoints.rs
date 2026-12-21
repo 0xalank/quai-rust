@@ -196,6 +196,101 @@ fn straight_and_resumed_replays_end_with_identical_roots() {
 }
 
 #[test]
+fn recovery_points_share_a_live_database_without_losing_their_own_versions() {
+    for export in [mainnet_slice(), fixture_chain()] {
+        let original = unique("one-worker");
+        let shared = unique("deferred");
+        let mut serial = options(&export, &original, None, false);
+        serial.jobs = 1;
+        let baseline = run(&serial).unwrap();
+        assert_eq!(baseline.failure, None);
+        let mut opts = options(&export, &shared, None, false);
+        opts.compact_every = Some(64);
+        let result = run(&opts).unwrap();
+        assert_eq!(result.failure, None);
+        let dir = dir_of(&export, &shared);
+        let points = checkpoint::list(&dir).unwrap();
+        assert_eq!(points.len(), 2);
+        let mut ids = vec![];
+        for (height, path) in &points {
+            let mut current = checkpoint::read(path).unwrap();
+            let s = current.state.as_mut().unwrap();
+            assert_eq!(s.file_height.take(), Some(0));
+            ids.push(s.version);
+            let old =
+                checkpoint::read(&checkpoint::path(&dir_of(&export, &original), *height)).unwrap();
+            assert!(
+                current.encode() == old.encode(),
+                "changed checkpoint at {height}"
+            );
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert!(store::state_path(&dir, 0).is_file());
+        assert!(!store::state_path(&dir, points[0].0).exists());
+        // Roll back only the newest recovery marker. The database head is
+        // ahead, so resume must open exactly the older committed version.
+        std::fs::remove_file(&points[0].1).unwrap();
+        let staged = dir.join(".state-copy-0123456789abcdef0123456789abcdef.partial");
+        std::fs::write(&staged, b"crash").unwrap();
+        let unrelated = dir.join("transfer.tmp");
+        std::fs::write(&unrelated, b"untouched").unwrap();
+        opts.resume = true;
+        let resumed = run(&opts).unwrap();
+        assert_eq!(resumed.failure, None);
+        assert_eq!(resumed.resumed_from, Some(points[1].0));
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"untouched");
+        let mut restored = latest(&export, &shared);
+        restored.state.as_mut().unwrap().file_height = None;
+        assert!(restored.encode() == latest(&export, &original).encode());
+        std::fs::remove_dir_all(original).unwrap();
+        std::fs::remove_dir_all(shared).unwrap();
+    }
+}
+
+#[test]
+fn killed_checkpoint_with_a_shared_database_resumes_the_published_version() {
+    let export = mainnet_slice();
+    let data = unique("shared-kill");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_quai-node"))
+        .arg("--datadir")
+        .arg(&data)
+        .args(["--log-level", "error", "replay", "--export"])
+        .arg(&export)
+        .args([
+            "--state",
+            "--jobs",
+            "2",
+            "--checkpoint-every",
+            "3",
+            "--commit-every",
+            "2",
+            "--compact-every",
+            "64",
+            "--no-report",
+        ])
+        .env("QUAI_NODE_TEST_FAULT", "checkpoint-before-rename@6")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(75));
+    let cp = latest(&export, &data);
+    assert_eq!((cp.height, cp.state.unwrap().file_height), (3, Some(0)));
+    let mut opts = options(&export, &data, None, true);
+    opts.compact_every = Some(64);
+    let outcome = run(&opts).unwrap();
+    assert_eq!(outcome.failure, None);
+    assert_eq!(
+        (outcome.resumed_from, outcome.highest_passed),
+        (Some(3), Some(8))
+    );
+    // A subsequent traditional inline replay can reopen the same directory.
+    let reopened = run(&options(&export, &data, None, true)).unwrap();
+    assert_eq!((reopened.resumed_from, reopened.run_heights), (Some(8), 0));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[test]
 fn tampered_checkpoints_are_rejected() {
     let export = mainnet_slice();
     let data = unique("tamper");
@@ -464,4 +559,90 @@ fn a_stateless_run_continues_from_a_state_checkpoint() {
 fn latest_in(dir: &Path) -> Checkpoint {
     let (_, path) = checkpoint::list(dir).unwrap().into_iter().next().unwrap();
     checkpoint::read(&path).unwrap()
+}
+
+#[test]
+fn archive_restarts_and_reads_earlier_versions_from_the_active_database() {
+    use quai_node::processor::{Processor, Settings};
+    use quai_node::qex::ExportReader;
+    use quai_node::rpc_view::ExportView;
+    use quai_rpc::view::ChainView;
+    use std::time::Instant;
+    let log = Log::new(Level::Warn);
+    let data = unique("archive");
+    let export = mainnet_slice();
+    let environment = "colosseum";
+    let dir = dir_of(&export, &data);
+    let open = |resume| {
+        Processor::open(
+            Chain::for_environment(environment).unwrap(),
+            Settings {
+                jobs: 2,
+                progress: Duration::from_secs(3600),
+                state: true,
+                datadir: Some(data.clone()),
+                resume,
+                checkpoint_every: 2,
+                commit_every: 2,
+                store: true,
+                shadow: false,
+                archive: true,
+                index_address_utxos: false,
+                prune_blocks: None,
+                keep_checkpoints: 2,
+            },
+            Some(caches()),
+            Instant::now(),
+        )
+    };
+    let feed = |mut processor: Processor, to| {
+        let reader = ExportReader::starting_at(
+            &export,
+            Manifest::load(&export).unwrap(),
+            processor.start(),
+            Some(to),
+        );
+        processor
+            .run(&mut replay::ExportSource::new(reader), &log)
+            .unwrap();
+        let summary = processor.finish(&log).unwrap();
+        assert_eq!(summary.failure, None, "{}", summary.line());
+        assert_eq!(summary.checkpoint, Some(to));
+    };
+    feed(open(false).unwrap(), 2);
+    let mut cp = latest(&export, &data);
+    assert_eq!(cp.state.as_ref().unwrap().file_height, Some(0));
+    assert!(!store::state_path(&dir, 2).exists());
+    let original = cp.clone();
+    let path = checkpoint::path(&dir, 2);
+    cp.state.as_mut().unwrap().file_height = Some(1);
+    std::fs::write(&path, cp.encode()).unwrap();
+    assert!(open(true).is_err(), "wrong state file accepted");
+    // Old archives kept the file locator only in the block index.
+    cp.state.as_mut().unwrap().file_height = None;
+    std::fs::write(&path, cp.encode()).unwrap();
+    drop(ExportView::open_store(&data, environment, &log).unwrap());
+    cp.state.as_mut().unwrap().digest[0] ^= 1;
+    std::fs::write(&path, cp.encode()).unwrap();
+    assert!(open(true).is_err(), "unbound legacy state accepted");
+    std::fs::write(&path, original.encode()).unwrap();
+    let processor = open(true).unwrap();
+    assert_eq!(processor.resumed_from(), Some(2));
+    feed(processor, 8);
+    let verify = |view: &dyn ChainView| {
+        assert_eq!(view.head(), 8);
+        let earlier = view.block_by_number(1).unwrap().unwrap();
+        let account = view.state(&earlier).unwrap();
+        account.balance(&[0; 20]).unwrap();
+        assert!(view.admin_import_chain("unused").is_err());
+        assert!(view.debug_chaindb_compact().is_err());
+    };
+    {
+        let mut processor = open(true).unwrap();
+        let (view, _) = processor.live_view().unwrap();
+        verify(&view);
+        verify(view.pinned().unwrap().as_ref());
+    }
+    verify(&ExportView::open_store(&data, environment, &log).unwrap());
+    std::fs::remove_dir_all(data).unwrap();
 }

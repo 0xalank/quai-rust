@@ -85,6 +85,8 @@ def outside_class(name):
 # --- notes -------------------------------------------------------------------
 INDEX = '`--node.index-address-utxos` (default off)'
 NOTES = {
+    'admin_importChain': 'Rust returns unavailable until a validated, durable import path exists.',
+    'debug_chaindbCompact': 'Rust returns unavailable. No database compaction is performed.',
     'quai_getLockedBalance': f'Quai address: `rawdb.ReadLockedBalance`, written only with {INDEX}; '
                              'a default node answers 0x0 and so does Rust',
     'quai_getOutpointsByAddress': f'`rawdb.ReadAddressUTXOs`, written only with {INDEX}: a default '
@@ -136,8 +138,7 @@ NOTES_B = {
                               'issued the template; no wallet use',
     'quai_submitKawpowBlock': 'as quai_submitScryptBlock',
     'quai_submitShaBlock': 'as quai_submitScryptBlock',
-    'quai_signAuxTemplate': '"MuSig2 keys not configured - set MUSIG2_PRIVKEY environment variable"; '
-                            'no wallet use',
+    'quai_signAuxTemplate': 'Rust restricts signing to private Unix IPC. A configured signer is required.',
     'quai_submitAuxTemplate': 'null for a template with a valid 2-of-3 MuSig2 signature, then gossip; '
                               'no wallet use',
     'quai_getSubsidyChainHeight': 'heights of the newest aux templates (defaults before any arrive); '
@@ -312,17 +313,15 @@ for ns in sorted({r['namespace'] for r in rows}):
     w('')
 w('## Where the Rust node answers differently')
 w('')
-w('Each served name answers with go-quai\'s JSON and error texts over the Go')
-w('oracles (`fixtures/protocol/rpc-parity.json`, `rpc-calls.json`,')
-w('`filters.json`, `qi-rpc.json`, `txpool.json`, `fixtures/native-rpc`).')
-w('What still differs:')
+w('Served means registered in the native dispatcher. The HTTP and WS columns')
+w('describe the Go inventory. Fixtures cover a subset of handler behavior.')
 w('')
-w('- Transports: the Rust node serves every name above over HTTP and')
-w('  WebSocket on one address; a default go-quai node serves `eth_*` and')
-w('  `txpool_*` over WebSocket only.')
+w('- Rust checks the configured namespace list per transport. The signer')
+w('  is IPC-only. Chain import and explicit database compaction currently')
+w('  return unavailable. Test side effects and persistence separately.')
 w('- `quai_clientVersion` and `eth_clientVersion` name the Rust node')
 w('  (`quai-rust/v<version>`); `rpc_modules` lists the namespaces the Rust')
-w('  node serves (the same on both transports).')
+w('  node serves on the requested transport.')
 w('- The address UTXO index (`--node.index-address-utxos`, off by default):')
 w('  `quai_getOutpointsByAddress` and the')
 w('  Qi balances answer from the UTXO set, as an indexing go-quai node does;')
@@ -356,7 +355,7 @@ for o in outside:
 w('')
 w('## Mining phase (class b)')
 w('')
-w('Not ported here: the mining phase comes last. A default go-quai zone node')
+w('Rust mining depends on node configuration. A default go-quai zone node')
 w('builds a pending header on every new head and every second whether or not')
 w('a miner is attached, so most class (b) methods answer on a non-mining node')
 w('(the notes above say what). No wallet needs them: Quais.js and Pelagus')

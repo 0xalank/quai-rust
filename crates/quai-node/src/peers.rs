@@ -64,8 +64,9 @@ const BATCH: u64 = 10;
 const NAMES: [&str; 3] = ["prime", "region", "zone"];
 const LOCATIONS: [&[u8]; 3] = [&[], &[0], &[0, 0]];
 const ZONE: usize = 2;
-/// Attempts per batch before the source gives up.
+/// Attempts per batch. Transport failures alone get one recovery round.
 const MAX_ATTEMPTS: u32 = 8;
+const RECONNECT_GRACE: Duration = Duration::from_secs(5);
 /// Consecutive faults before a peer is dropped.
 const MAX_STRIKES: u32 = 6;
 /// Batches fetched ahead of the processor.
@@ -757,6 +758,7 @@ struct JobState {
     excluded: HashSet<usize>,
     attempts: u32,
     single: bool,
+    retry_at: Option<Instant>,
 }
 #[derive(Clone)]
 struct Fetched {
@@ -764,6 +766,9 @@ struct Fetched {
     source: usize,
 }
 struct Sched {
+    // A node that imported this checkpoint may hold no earlier bodies.
+    // Start each context's batches at the first block we actually need.
+    bases: [u64; 3],
     pending: BTreeSet<(u64, Job)>,
     state: HashMap<Job, JobState>,
     zone: BTreeMap<u64, Vec<Fetched>>,
@@ -811,6 +816,7 @@ impl Sched {
             [heads[0].1 + 1, heads[1].1 + 1]
         };
         Self {
+            bases: [0; 3],
             pending: BTreeSet::new(),
             state: HashMap::new(),
             zone: BTreeMap::new(),
@@ -823,6 +829,23 @@ impl Sched {
             write_pos: start,
             error: None,
         }
+    }
+    fn align_at_checkpoint(&mut self, heads: [(Hash, u64); 3]) {
+        self.bases = [heads[0].1 + 1, heads[1].1 + 1, self.write_pos];
+        self.dom_next = [self.bases[0], self.bases[1]];
+        self.zone_next = self.write_pos;
+    }
+    /// On a pruned peer the checkpoint's last prime or region may be
+    /// older than the first retained zone. Probe from the first record
+    /// we need, including on a later poll after an empty reply. Otherwise
+    /// the initial step may overshoot a short tail and the binary search
+    /// can land entirely below the retained range. These are search hints,
+    /// never evidence that a peer holds the requested blocks.
+    fn probe_from(&self, heads: [u64; 3]) -> [u64; 3] {
+        [0, 1, ZONE].map(|c| heads[c].max(self.bases[c]))
+    }
+    fn batch_start(&self, context: usize, number: u64) -> u64 {
+        number - (number.saturating_sub(self.bases[context]) % BATCH)
     }
     /// The fetch limit in each context for a peer with these heads: the zone
     /// head less the margin, the prime and region heads.
@@ -858,6 +881,7 @@ impl Sched {
             excluded: HashSet::new(),
             attempts: 0,
             single: false,
+            retry_at: None,
         });
         self.pending.insert((st.need, job));
     }
@@ -890,9 +914,11 @@ impl Sched {
     /// ([`Sched::limits`]): a batch is asked only of a peer that holds all
     /// of it.
     fn take(&mut self, source: usize, limits: [u64; 3]) -> Option<(Job, bool)> {
+        let now = Instant::now();
         let (found, single) = self.pending.iter().find_map(|&(need, job)| {
             let st = self.state.get(&job)?;
             (!st.excluded.contains(&source)
+                && st.retry_at.is_none_or(|at| now >= at)
                 && need <= limits[ZONE]
                 && job.start + BATCH - 1 <= limits[job.ctx])
                 .then_some(((need, job), st.single))
@@ -994,9 +1020,25 @@ impl Sched {
                 // At the peers' head: try again from the start later.
                 st.attempts = 0;
                 st.excluded.clear();
+                st.retry_at = None;
+            } else if st.excluded.is_empty() && !st.single && st.attempts < 2 * MAX_ATTEMPTS {
+                // A burst of closed streams can spend the whole budget
+                // before a connected reserve has been probed. Delay this
+                // job once while the rest of the window can still advance.
+                // Missing or invalid replies exclude a source. Oversized
+                // frames set single. Neither qualifies for this extension.
+                st.retry_at
+                    .get_or_insert_with(|| Instant::now() + RECONNECT_GRACE);
             } else {
+                // A later I/O error must not disguise a prior data fault as
+                // a transport-only failure to the desktop supervisor.
+                let mixed = if !exclude && !single && (!st.excluded.is_empty() || st.single) {
+                    "mixed peer faults, "
+                } else {
+                    ""
+                };
                 self.error = Some(format!(
-                    "{} batch {}: no valid reply after {} attempts (last: {why})",
+                    "{} batch {}: no valid reply after {} attempts (last: {mixed}{why})",
                     NAMES[job.ctx], job.start, st.attempts
                 ));
             }
@@ -1029,22 +1071,38 @@ impl Sched {
                 excluded: HashSet::new(),
                 attempts: 0,
                 single: false,
+                retry_at: None,
             },
         );
         self.retry(job, source, true, false, why);
     }
+    fn zone_at(&self, z: u64) -> Option<Fetched> {
+        let start = self.batch_start(ZONE, z);
+        self.zone.get(&start)?.get((z - start) as usize).cloned()
+    }
+
+    /// When a dominant batch is incomplete we can often resolve the
+    /// height with the records already checked by the batch workers.
+    fn buffered(&self, z: u64) -> [Option<Fetched>; 3] {
+        let Some(zone) = self.zone_at(z) else {
+            return [None, None, None];
+        };
+        let coincident = |ctx: usize| {
+            self.dom[ctx]
+                .get(&zone.block.numbers[ctx])
+                .filter(|f| f.block.hash == zone.block.hash)
+                .cloned()
+        };
+        [coincident(0), coincident(1), Some(zone)]
+    }
+
     /// What zone height `z` waits for; `first`: it is the processor's start
     /// block, which comes without dominant records.
     fn step(&mut self, z: u64, first: bool) -> Step {
         self.write_pos = z;
         self.fill();
-        let start = z / BATCH * BATCH;
-        let Some(zone) = self
-            .zone
-            .get(&start)
-            .and_then(|b| b.get((z - start) as usize))
-            .cloned()
-        else {
+        let start = self.batch_start(ZONE, z);
+        let Some(zone) = self.zone_at(z) else {
             // `fill` asks only for whole batches below the fetch limit.
             return if self.zone_end > 0 && start + BATCH > self.zone_end {
                 Step::Head { ctx: ZONE, start }
@@ -1078,8 +1136,14 @@ impl Sched {
             return Step::Height(records);
         }
         for (c, number) in n.iter().enumerate() {
-            let start = number / BATCH * BATCH;
-            if dom[c].is_none() && self.dom_end[c] > 0 && start + BATCH > self.dom_end[c] {
+            let start = self.batch_start(c, *number);
+            // A pinned tail can contain a whole zone batch but no new
+            // prime or region at all. Let PeerResume check each zone's
+            // proof and fetch its coincident views by hash in that case.
+            if dom[c].is_none()
+                && (self.dom_end[c] > 0 || self.bases[c] > 0)
+                && start + BATCH > self.dom_end[c]
+            {
                 return Step::Head { ctx: c, start };
             }
         }
@@ -1088,7 +1152,7 @@ impl Sched {
     /// Drop the batches below the next zone height `z` and the dominant
     /// records below the last ones delivered.
     fn delivered(&mut self, z: u64, last: &[Option<Tip>; 3]) {
-        let start = z / BATCH * BATCH;
+        let start = self.batch_start(ZONE, z);
         let below: Vec<u64> = self.zone.range(..start).map(|(k, _)| *k).collect();
         for k in below {
             self.zone.remove(&k);
@@ -1161,20 +1225,36 @@ impl Shared {
     ) -> Result<(), String> {
         // One probe per peer at a time: a peer that connects while it is
         // being added must not become two sources.
-        if lock(&self.sources).iter().any(|s| s.peer == peer) || !lock(&self.probing).insert(peer) {
+        if lock(&self.sources).iter().any(|s| {
+            s.peer == peer
+                && (s.alive.load(Ordering::Relaxed) || lock(&s.stats).strikes >= MAX_STRIKES)
+        }) || !lock(&self.probing).insert(peer)
+        {
             return Err("already a source".into());
         }
-        let probed = async {
-            let mut conn = Conn::new(node.clone(), peer)?;
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                conn.heads(self.genesis, hints, 1024),
-            )
-            .await
-            .map_err(|_| "head probe timed out".to_string())?
-            .map_err(|e| e.to_string())
-        }
-        .await;
+        // The same connection may just have delivered a large trie. A
+        // remote rate limit closes the stream, not the connection. Don't
+        // permanently discard the only block source for a transient close.
+        // Keep the original deadline and never retry an invalid response.
+        let probed = tokio::time::timeout(Duration::from_secs(120), async {
+            let mut delay = Duration::from_millis(500);
+            loop {
+                let mut conn = Conn::new(node.clone(), peer)?;
+                match conn.heads(self.genesis, hints, 1024).await {
+                    Err(Fault::Io(_))
+                        if delay <= Duration::from_secs(8)
+                            && node.is_connected(&peer)
+                            && !self.stop.load(Ordering::Relaxed) =>
+                    {
+                        tokio::time::sleep(delay).await;
+                        delay *= 2;
+                    }
+                    result => return result.map_err(|e| e.to_string()),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("head probe timed out".to_string()));
         lock(&self.probing).remove(&peer);
         let heads = probed?;
         let src = {
@@ -1187,15 +1267,25 @@ impl Shared {
             {
                 return Err("peer limit reached".into());
             }
+            // Reconnecting the same identity preserves every job exclusion.
+            // Retired workers keep their old Arc and cannot be reactivated.
+            let slot = sources.iter().position(|s| s.peer == peer);
+            if slot.is_some_and(|i| sources[i].alive.load(Ordering::Relaxed)) {
+                return Err("already a source".into());
+            }
             let src = Arc::new(Source {
-                index: sources.len(),
+                index: slot.unwrap_or(sources.len()),
                 peer,
                 node,
                 heads: heads.map(AtomicU64::new),
                 alive: AtomicBool::new(true),
                 stats: Mutex::new(Stats::default()),
             });
-            sources.push(src.clone());
+            if let Some(slot) = slot {
+                sources[slot] = src.clone();
+            } else {
+                sources.push(src.clone());
+            }
             src
         };
         self.update_end();
@@ -1273,7 +1363,8 @@ async fn head_poll(src: Arc<Source>, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::Relaxed) && src.alive.load(Ordering::Relaxed) {
         tokio::time::sleep(HEAD_POLL).await;
         let from = src.heads();
-        let probe = conn.heads(shared.genesis, from, HEAD_STEP);
+        let hints = lock(&shared.sched).probe_from(from);
+        let probe = conn.heads(shared.genesis, hints, HEAD_STEP);
         if let Ok(Ok(heads)) = tokio::time::timeout(Duration::from_secs(60), probe).await {
             // The zone head only moves up, as before; a dominant head is the
             // peer's answer (it can move back in a reorganization).
@@ -1289,10 +1380,12 @@ async fn head_poll(src: Arc<Source>, shared: Arc<Shared>) {
 }
 
 fn peer_of(a: &Multiaddr) -> Option<PeerId> {
-    a.iter().find_map(|p| match p {
-        libp2p::multiaddr::Protocol::P2p(id) => Some(id),
+    // A relayed address contains two peer IDs. A connection to the
+    // relay alone does not mean the configured source is connected.
+    match a.iter().last() {
+        Some(libp2p::multiaddr::Protocol::P2p(id)) => Some(id),
         _ => None,
-    })
+    }
 }
 async fn wait_connected(node: &PublicNode, peer: &PeerId, secs: u64) -> bool {
     let until = Instant::now() + Duration::from_secs(secs);
@@ -1386,14 +1479,27 @@ impl PeerSource {
         options: Options,
         log: crate::log::Log,
     ) -> Result<Self, String> {
+        Self::start_with_resume(runtime, node, options, log, None)
+    }
+    pub(crate) fn start_with_resume(
+        runtime: &tokio::runtime::Handle,
+        node: Arc<PublicNode>,
+        options: Options,
+        log: crate::log::Log,
+        resume: Option<PeerResume>,
+    ) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
         let status = Arc::new(Status::default());
         let stop = Arc::new(AtomicBool::new(false));
         let o = options.clone();
+        let mut sched = Sched::new(o.start, o.heads, o.to);
+        if resume.is_some() && o.start > 0 {
+            sched.align_at_checkpoint(o.heads);
+        }
         let shared = Arc::new(Shared {
             sources: Mutex::new(vec![]),
             probing: Mutex::new(HashSet::new()),
-            sched: Mutex::new(Sched::new(o.start, o.heads, o.to)),
+            sched: Mutex::new(sched),
             notify: Notify::new(),
             stop: stop.clone(),
             status: status.clone(),
@@ -1403,7 +1509,7 @@ impl PeerSource {
             inflight: o.inflight.clamp(1, 4),
         });
         runtime.spawn(connect(node.clone(), shared.clone(), o.clone(), log));
-        runtime.spawn(assemble(shared, o, tx, log));
+        runtime.spawn(assemble(shared, o, tx, log, resume));
         Ok(Self {
             rx,
             peeked: None,
@@ -1479,23 +1585,39 @@ fn bootnodes_for_genesis(genesis: &Hash) -> &'static [&'static str] {
 /// Dial the configured and the public peers; every connected peer that
 /// answers the genesis check becomes a source.
 async fn connect(node: Arc<PublicNode>, shared: Arc<Shared>, o: Options, log: crate::log::Log) {
-    // Numbers every synced peer has: the start of the head probes.
-    let hints = [o.heads[0].1, o.heads[1].1, o.start];
-    // Every connected peer, the ones a bootstrap or the gossip intake
-    // connected included, is tried once as a source. The peer list is
-    // polled: the node's event queue belongs to the gossip intake, which
-    // runs beside this source when the node catches up in tip mode.
+    let hints = lock(&shared.sched).probe_from([o.heads[0].1, o.heads[1].1, o.start]);
+    // Keep extra connections in reserve while all source slots are full.
+    // The node's event queue belongs to the gossip intake, so reconcile
+    // peers by polling. Losing a connection immediately frees its slot.
     {
         let (node, shared) = (node.clone(), shared.clone());
         tokio::spawn(async move {
             let mut tried = HashSet::new();
+            let mut probes = tokio::task::JoinSet::new();
             while !shared.stop.load(Ordering::Relaxed) {
-                for peer in node.connected_peers() {
-                    if !tried.insert(peer) {
-                        continue;
+                while probes.try_join_next().is_some() {}
+                let connected = node.connected_peers();
+                tried.retain(|p| connected.contains(p));
+                let mut retired = false;
+                for src in shared.alive() {
+                    if !connected.contains(&src.peer) {
+                        src.alive.store(false, Ordering::Relaxed);
+                        retired = true;
                     }
+                }
+                if retired {
+                    shared.update_end();
+                }
+                let available = shared
+                    .max_peers
+                    .saturating_sub(shared.alive().len() + probes.len());
+                for peer in connected
+                    .into_iter()
+                    .filter(|p| tried.insert(*p))
+                    .take(available)
+                {
                     let (shared, node) = (shared.clone(), node.clone());
-                    tokio::spawn(async move {
+                    probes.spawn(async move {
                         match shared.add(node, peer, hints).await {
                             Ok(()) => log.info(&format!("peer {peer}: source")),
                             Err(e) => log.debug(&format!("peer {peer}: not a source: {e}")),
@@ -1506,57 +1628,148 @@ async fn connect(node: Arc<PublicNode>, shared: Arc<Shared>, o: Options, log: cr
             }
         });
     }
-    let mut targets: Vec<Multiaddr> = o.peers.clone();
-    if o.public {
-        match public_allowed() {
-            Ok(gateway) => {
-                log.info(&format!("public peers allowed (gateway {gateway})"));
-                targets.extend(
-                    bootnodes_for_genesis(&o.genesis)
-                        .iter()
-                        .filter_map(|a| a.parse().ok()),
-                );
-            }
-            Err(e) => log.warn(&format!("public peers not used: {e}")),
-        }
-    }
-    for address in targets {
-        if let Err(e) = node.dial(address.clone()).await {
-            // A peer that a bootstrap already connected is not news.
-            let e = e.to_string();
-            if e.contains("already connected") {
-                log.debug(&format!("dial {address}: {e}"));
-            } else {
-                log.warn(&format!("dial {address}: {e}"));
-            }
-            continue;
-        }
-        let Some(peer) = peer_of(&address) else {
-            continue;
-        };
-        if wait_connected(&node, &peer, 15).await && o.public {
-            let bare: Multiaddr = address
-                .iter()
-                .filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_)))
-                .collect();
-            let _ = node.kad_add(peer, bare).await;
-        }
-    }
-    if o.public {
-        let _ = node.closest_peers(node.id.to_bytes()).await;
-    }
-    // Look for more peers while fewer than the limit are in use.
+    // The same set of targets is used for the initial connection and
+    // recovery. If there is no reserve and the last socket disappears,
+    // Kademlia alone cannot find another peer on a private network.
+    // Leave active transfers alone and cap the dial rate while offline.
+    let mut delay = RECONNECT_GRACE;
+    let mut redial = Instant::now();
+    let mut walk = Instant::now() + Duration::from_secs(60);
+    let mut initial = true;
     while !shared.stop.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        if o.public && shared.alive().len() < shared.max_peers {
-            let _ = node.closest_peers(node.id.to_bytes()).await;
+        let active = shared.status.peers.load(Ordering::Relaxed);
+        let now = Instant::now();
+        if initial || (active == 0 && now >= redial) {
+            dial_targets_for(node.clone(), o.peers.clone(), o.genesis, o.public, log).await;
+            redial = Instant::now() + delay;
+            walk = Instant::now() + Duration::from_secs(60);
+            delay = (delay * 2).min(Duration::from_secs(60));
+            initial = false;
+        } else if active > 0 {
+            delay = RECONNECT_GRACE;
+            redial = now + delay;
+            if o.public && active < shared.max_peers && now >= walk {
+                if public_allowed().is_ok() {
+                    let _ = node.closest_peers(node.id.to_bytes()).await;
+                }
+                walk = now + Duration::from_secs(60);
+            }
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Single-block fallback for a pinned run or the live follower. A peer may
+/// have the full zone block but fewer than ten coincident blocks since
+/// the checkpoint. Determine exactly which views to request from the
+/// zone proof, including before KawPoW. This never bypasses the ordinary
+/// source chain checks or the processor's independent block execution.
+#[derive(Clone)]
+pub(crate) struct PeerResume {
+    pub chain: Arc<crate::spec::Chain>,
+    pub caches: Arc<quai_consensus::pow::SharedCaches>,
+}
+
+/// A short sequence of single records following bulk requests. Reuse a
+/// stream and leave capacity for the peer's other work even on loopback.
+#[derive(Default)]
+struct TailReader {
+    conn: Option<Conn>,
+    last: Option<Instant>,
+}
+
+impl TailReader {
+    async fn ready(&mut self, source: &Source) -> Option<&mut Conn> {
+        if let Some(at) = self.last {
+            let pause = Duration::from_millis(25).saturating_sub(at.elapsed());
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+        }
+        self.last = Some(Instant::now());
+        if self.conn.as_ref().is_none_or(|c| c.peer != source.peer) {
+            self.conn = Some(Conn::new(source.node.clone(), source.peer).ok()?);
+        }
+        self.conn.as_mut()
+    }
+
+    async fn one(&mut self, source: &Source, ctx: usize, id: Hash) -> Option<Fetched> {
+        let conn = self.ready(source).await?;
+        let mut objects = conn.objects(ctx, id, false).await.ok()?;
+        if objects.len() != 1 {
+            return None;
+        }
+        let block = decode_block(objects.pop()?, ctx).ok()?;
+        (block.hash == id).then(|| Fetched {
+            block: Arc::new(block),
+            source: source.index,
+        })
+    }
+}
+
+impl PeerResume {
+    async fn height(
+        &self,
+        reader: &mut TailReader,
+        source: &Source,
+        z: u64,
+        first: bool,
+        mut buffered: [Option<Fetched>; 3],
+    ) -> Option<Vec<Fetched>> {
+        use quai_consensus::{history::Record, placement, verifier::Verifier};
+        let zone = match buffered[ZONE].take() {
+            Some(known) => known,
+            None => {
+                let id = reader
+                    .ready(source)
+                    .await?
+                    .block_hash(ZONE, z)
+                    .await
+                    .ok()??;
+                reader.one(source, ZONE, id).await?
+            }
+        };
+        if zone.block.number != z {
+            return None;
+        }
+        let mut records = Vec::with_capacity(3);
+        if !first {
+            let resume = self.clone();
+            let block = zone.block.clone();
+            let order = tokio::task::spawn_blocking(move || {
+                let record = Record::decode(&block.raw).ok()?;
+                let mut verifier = Verifier::with_shared_caches(resume.caches);
+                let profile = resume.chain.placement_profile(ZONE);
+                Some(
+                    placement::verify_placement(&mut verifier, &record, &profile)
+                        .ok()?
+                        .order as usize,
+                )
+            })
+            .await
+            .ok()??;
+            for (ctx, record) in buffered.iter_mut().enumerate().take(ZONE).skip(order) {
+                records.push(match record.take() {
+                    Some(known) => known,
+                    None => reader.one(source, ctx, zone.block.hash).await?,
+                });
+            }
+        }
+        records.push(zone);
+        Some(records)
     }
 }
 
 /// Put the fetched batches together, height by height, and queue them.
-async fn assemble(shared: Arc<Shared>, o: Options, tx: SyncSender<Item>, log: crate::log::Log) {
+async fn assemble(
+    shared: Arc<Shared>,
+    o: Options,
+    tx: SyncSender<Item>,
+    log: crate::log::Log,
+    resume: Option<PeerResume>,
+) {
     let mut chain = Chain::new(o.start, o.heads, o.genesis);
+    let mut tail = TailReader::default();
     let mut z = o.start;
     let mut failures: HashMap<u64, u32> = HashMap::new();
     let send = |item: Item| -> bool {
@@ -1591,9 +1804,37 @@ async fn assemble(shared: Arc<Shared>, o: Options, tx: SyncSender<Item>, log: cr
             }));
             return;
         }
-        let step = lock(&shared.sched).step(z, z == o.start && z > 0);
+        let first = z == o.start && z > 0;
+        let mut step = lock(&shared.sched).step(z, first);
+        if let Some(resume) = &resume {
+            if matches!(step, Step::Head { .. }) && z < lock(&shared.sched).zone_end {
+                let buffered = lock(&shared.sched).buffered(z);
+                let mut peers = shared.alive();
+                let n = peers.len();
+                if n > 1 {
+                    peers.rotate_left(failures.get(&z).copied().unwrap_or(0) as usize % n);
+                }
+                for src in peers {
+                    if shared.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if src.heads()[ZONE].saturating_sub(o.margin) < z {
+                        continue;
+                    }
+                    if let Some(records) = resume
+                        .height(&mut tail, &src, z, first, buffered.clone())
+                        .await
+                    {
+                        step = Step::Height(records);
+                        break;
+                    }
+                }
+            }
+        }
         match step {
-            Step::Head { ctx, start } if o.handoff => {
+            Step::Head { ctx, start }
+                if o.handoff && shared.status.peers.load(Ordering::Relaxed) > 0 =>
+            {
                 // Before the last partial batch: gossip delivers the head.
                 let s = lock(&shared.sched);
                 let head = if ctx == ZONE {
@@ -1666,13 +1907,14 @@ async fn assemble(shared: Arc<Shared>, o: Options, tx: SyncSender<Item>, log: cr
                             return;
                         }
                         let mut s = lock(&shared.sched);
-                        let start = z / BATCH * BATCH;
+                        let start = s.batch_start(ZONE, z);
                         s.invalidate(Job { ctx: ZONE, start }, &e);
                         for f in records.iter().filter(|f| f.block.ctx != ZONE) {
+                            let start = s.batch_start(f.block.ctx, f.block.number);
                             s.invalidate(
                                 Job {
                                     ctx: f.block.ctx,
-                                    start: f.block.number / BATCH * BATCH,
+                                    start,
                                 },
                                 &e,
                             );
@@ -1709,10 +1951,16 @@ pub async fn dial_targets_for(
                         .filter_map(|a| a.parse().ok()),
                 );
             }
-            Err(e) => log.warn(&format!("public peers not used: {e}")),
+            Err(e) => {
+                log.warn(&format!("public peers not used: {e}"));
+                return;
+            }
         }
     }
     for address in targets {
+        if peer_of(&address).is_some_and(|p| node.is_connected(&p)) {
+            continue;
+        }
         if let Err(e) = node.dial(address.clone()).await {
             // A peer that a bootstrap already connected is not news.
             let e = e.to_string();
@@ -1727,10 +1975,8 @@ pub async fn dial_targets_for(
             continue;
         };
         if wait_connected(&node, &peer, 15).await && public {
-            let bare: Multiaddr = address
-                .iter()
-                .filter(|p| !matches!(p, libp2p::multiaddr::Protocol::P2p(_)))
-                .collect();
+            let mut bare = address;
+            bare.pop();
             let _ = node.kad_add(peer, bare).await;
         }
     }
@@ -1948,11 +2194,73 @@ pub async fn fetch_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_uses_the_destination_identity_through_a_relay() {
+        use libp2p::multiaddr::Protocol;
+        let mut route: Multiaddr = COLOSSEUM_BOOTNODES[0].parse().unwrap();
+        let relay = peer_of(&route).unwrap();
+        let dest = peer_of(&COLOSSEUM_BOOTNODES[1].parse().unwrap()).unwrap();
+        assert_ne!(relay, dest);
+        route.push(Protocol::P2pCircuit);
+        assert_eq!(peer_of(&route), None);
+        route.push(Protocol::P2p(dest));
+        assert_eq!(peer_of(&route), Some(dest));
+    }
+
+    #[test]
+    fn closed_stream_gets_one_bounded_recovery_round_without_masking_bad_data() {
+        let start = 7_033_300;
+        let data = "afc7c166/18325: connection is closed";
+        let job = Job { ctx: ZONE, start };
+        let heads = [0, 0, start + BATCH * 4];
+        let advertised = heads.map(AtomicU64::new);
+        let new = || {
+            let mut s = Sched::new(start, [([0; 32], 0); 3], Some(start));
+            s.set_heads(heads, 0);
+            s
+        };
+        let fail = |s: &mut Sched, peer, e| {
+            assert_eq!(s.take(peer, heads), Some((job, false)));
+            s.settle(peer, &advertised, job, Err(e));
+        };
+        let mut s = new();
+        for i in 0..MAX_ATTEMPTS {
+            fail(&mut s, i as usize, Fault::Io(data.into()));
+        }
+        assert!(s.error.is_none());
+        assert!(s.take(99, heads).is_none());
+        s.state.get_mut(&job).unwrap().retry_at = Some(Instant::now());
+        for i in 0..MAX_ATTEMPTS {
+            fail(&mut s, 100 + i as usize, Fault::Io(data.into()));
+        }
+        assert_eq!(
+            s.error.unwrap(),
+            format!("zone batch 7033300: no valid reply after 16 attempts (last: io: {data})")
+        );
+        for problem in [
+            Fault::Bad("invalid block".into()),
+            Fault::Missing("block".into()),
+        ] {
+            let mut s = new();
+            fail(&mut s, 0, problem);
+            for i in 1..MAX_ATTEMPTS {
+                fail(&mut s, i as usize, Fault::Io(data.into()));
+            }
+            assert!(s
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("after 8 attempts (last: mixed peer faults"));
+        }
+    }
+
     /// The batch that holds `to` is fetched even when `to` does not end a
     /// ten-block batch (a source stopped at `to` waited for it forever).
     #[test]
     fn the_batch_that_holds_to_is_fetched() {
         let mut s = Sched {
+            bases: [0; 3],
             pending: BTreeSet::new(),
             state: HashMap::new(),
             zone: BTreeMap::new(),
@@ -2176,6 +2484,39 @@ mod tests {
             Step::Head { ctx, start } => Some((*ctx, *start)),
             _ => None,
         }
+    }
+    #[test]
+    fn compact_peer_probes_begin_with_the_first_required_record() {
+        let heights = [1_684_063, 4_095_406, 7_682_000];
+        let heads = heights.map(|n| (hash_of(n), n));
+        let mut s = Sched::new(heights[ZONE], heads, None);
+        assert_eq!(s.probe_from(heights), heights);
+        s.align_at_checkpoint(heads);
+        let first = [1_684_064, 4_095_407, 7_682_000];
+        assert_eq!(s.probe_from(heights), first);
+        assert_eq!(s.probe_from([0; 3]), first);
+        let newer = [1_684_109, 4_095_608, 7_683_000];
+        assert_eq!(s.probe_from(newer), newer);
+        // A hint must never raise the fetch limit.
+        s.set_heads([0, 0, 7_682_009], 0);
+        assert_eq!(s.dom_end, [0, 0]);
+    }
+
+    #[test]
+    fn pinned_zone_batch_without_retained_prime_uses_the_verified_fallback() {
+        let slice = Slice::new(1_000, 110, 550, 1_040, |_| ZONE);
+        let mut pinned = Sim::new(&slice, 1_010, 0, 1);
+        pinned.s.align_at_checkpoint(slice.tips[&1_010]);
+        let peer = [[0, 0, 1_039]];
+        pinned.report(&peer);
+        let step = pinned.pass(&slice, &peer).unwrap();
+        assert_eq!(pinned.z, 1_011);
+        assert_eq!(head_of(&step), Some((0, 111)));
+        assert_eq!((pinned.faults, pinned.not_yet), (0, 0));
+
+        let mut ordinary = Sim::new(&slice, 1_010, 0, 1);
+        ordinary.report(&peer);
+        assert!(matches!(ordinary.pass(&slice, &peer).unwrap(), Step::Wait));
     }
     /// The slice of the first shadow run's stop (2026-11-19): zone 11,212,902
     /// is prime block 2,480,939; prime blocks every 4 zone heights before it

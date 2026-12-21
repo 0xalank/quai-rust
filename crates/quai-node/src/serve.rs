@@ -35,6 +35,12 @@ use std::sync::Arc;
 /// Optional reader for serving zone state/ETX trie nodes and contract bytecode over P2P.
 pub trait TrieNodeReader: Send + Sync {
     fn trie_node(&self, hash: &Hash) -> Option<Vec<u8>>;
+    fn has_checkpoint(&self) -> bool {
+        false
+    }
+    fn checkpoint(&self, _pin: Option<Hash>) -> quai_network::public::checkpoints::Status {
+        quai_network::public::checkpoints::Status::Unavailable
+    }
 }
 
 /// go-quai's `C_NumPrimeBlocksToDownload`: the blocks of one
@@ -43,16 +49,51 @@ const BATCH: u64 = 10;
 const ZONE: usize = 2;
 
 pub struct StoreServer {
-    view: ExportView,
+    view: Option<ExportView>,
     genesis: Hash,
     /// The locations of the slice's prime, region and zone chains.
     locations: [Vec<u8>; 3],
     trie_reader: Option<Arc<dyn TrieNodeReader>>,
 }
+
+/// A running node's live view has callbacks into the network. Neither the
+/// network nor an idle peer stream may keep that view and its databases
+/// alive after the run loop exits. Hold it only for the duration of a read.
+struct RunningStore(std::sync::Weak<StoreServer>);
+
+impl Store for RunningStore {
+    fn has_checkpoint(&self) -> bool {
+        self.0.upgrade().is_some_and(|s| s.has_checkpoint())
+    }
+    fn checkpoint(&self, pin: Option<Hash>) -> quai_network::public::checkpoints::Status {
+        self.0.upgrade().map_or(
+            quai_network::public::checkpoints::Status::Unavailable,
+            |s| s.checkpoint(pin),
+        )
+    }
+    fn answer(&self, request: &QuaiRequestMessage) -> Option<rs::Response> {
+        match self.0.upgrade() {
+            Some(server) => server.answer(request),
+            None => NotFound.answer(request),
+        }
+    }
+}
+
 impl StoreServer {
+    pub(crate) fn handle(self: &Arc<Self>) -> Arc<dyn Store> {
+        Arc::new(RunningStore(Arc::downgrade(self)))
+    }
+
     pub fn new(view: ExportView, genesis: Hash, location: [u8; 2]) -> Self {
         Self {
-            view,
+            view: Some(view),
+            ..Self::genesis_only(genesis, location)
+        }
+    }
+    /// Permit mutual genesis checks before a joining node has any state.
+    pub fn genesis_only(genesis: Hash, location: [u8; 2]) -> Self {
+        Self {
+            view: None,
             genesis,
             locations: [vec![], vec![location[0]], location.to_vec()],
             trie_reader: None,
@@ -67,16 +108,16 @@ impl StoreServer {
             return Some(self.genesis);
         }
         if ctx == ZONE {
-            self.view.hash_at(number)
+            self.view.as_ref()?.hash_at(number)
         } else {
-            self.view.dominant_hash_at(ctx as u8, number)
+            self.view.as_ref()?.dominant_hash_at(ctx as u8, number)
         }
     }
     fn object(&self, ctx: usize, hash: &Hash) -> Option<ProtoWorkObject> {
         let bytes = if ctx == ZONE {
-            self.view.raw_block(hash)?.1
+            self.view.as_ref()?.raw_block(hash)?.1
         } else {
-            self.view.raw_dominant(ctx as u8, hash)?
+            self.view.as_ref()?.raw_dominant(ctx as u8, hash)?
         };
         ProtoWorkObject::decode(bytes.as_slice()).ok()
     }
@@ -141,6 +182,17 @@ fn number(bytes: &[u8]) -> Option<u64> {
     (digits.len() <= 8).then(|| digits.iter().fold(0u64, |n, b| (n << 8) | *b as u64))
 }
 impl Store for StoreServer {
+    fn has_checkpoint(&self) -> bool {
+        self.trie_reader
+            .as_ref()
+            .is_some_and(|r| r.has_checkpoint())
+    }
+    fn checkpoint(&self, pin: Option<Hash>) -> quai_network::public::checkpoints::Status {
+        self.trie_reader.as_ref().map_or(
+            quai_network::public::checkpoints::Status::Unavailable,
+            |r| r.checkpoint(pin),
+        )
+    }
     fn answer(&self, request: &QuaiRequestMessage) -> Option<rs::Response> {
         let location = request.location.as_ref().map(|l| l.value.as_slice());
         let Some(ctx) = self

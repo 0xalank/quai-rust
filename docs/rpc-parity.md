@@ -64,14 +64,14 @@ Subscriptions are listed as `<namespace>_subscribe` with their name.
 | Name | Go source | HTTP | WS | Rust | Class | Note |
 |---|---|---|---|---|---|---|
 | `admin_exportChain` | quai/api.go:155 | no (`--rpc.http-api admin`) | no (`--rpc.ws-api admin`) | served | (c) |  |
-| `admin_importChain` | quai/api.go:202 | no (`--rpc.http-api admin`) | no (`--rpc.ws-api admin`) | served | (c) |  |
+| `admin_importChain` | quai/api.go:202 | no (`--rpc.http-api admin`) | no (`--rpc.ws-api admin`) | served | (c) | Rust returns unavailable until a validated, durable import path exists. |
 
 ### debug
 
 | Name | Go source | HTTP | WS | Rust | Class | Note |
 |---|---|---|---|---|---|---|
 | `debug_accountRange` | quai/api.go:311 | no (`--rpc.http-api debug`) | yes | served | (c) |  |
-| `debug_chaindbCompact` | internal/quaiapi/api.go:1708 | no (`--rpc.http-api debug`) | no (`--rpc.ws-api debug`) | served | (c) |  |
+| `debug_chaindbCompact` | internal/quaiapi/api.go:1708 | no (`--rpc.http-api debug`) | no (`--rpc.ws-api debug`) | served | (c) | Rust returns unavailable. No database compaction is performed. |
 | `debug_chaindbProperty` | internal/quaiapi/api.go:1697 | no (`--rpc.http-api debug`) | no (`--rpc.ws-api debug`) | served | (c) |  |
 | `debug_dumpBlock` | quai/api.go:263 | no (`--rpc.http-api debug`) | yes | served | (c) |  |
 | `debug_getBlockRlp` | internal/quaiapi/api.go:1644 | no (`--rpc.http-api debug`) | yes | served | (c) |  |
@@ -237,7 +237,7 @@ Subscriptions are listed as `<namespace>_subscribe` with their name.
 | `quai_rewardAnalytics` | internal/quaiapi/quai_api.go:2584 | yes | yes | served | (a) | total supply from the supply index (`--node.index-address-utxos` (default off)); a default node answers "0" after its walk of the genesis unlocks |
 | `quai_sendRawTransaction` | internal/quaiapi/api.go:1596 | yes | yes | served | (a) | pool submission (not read-only) |
 | `quai_setWorkShareP2PThreshold` | internal/quaiapi/quai_api.go:1660 | yes | yes | served | (c) | a setter on the public API |
-| `quai_signAuxTemplate` | internal/quaiapi/quai_api.go:1910 | yes | yes | served | (b) | "MuSig2 keys not configured - set MUSIG2_PRIVKEY environment variable"; no wallet use |
+| `quai_signAuxTemplate` | internal/quaiapi/quai_api.go:1910 | yes | yes | served | (b) | Rust restricts signing to private Unix IPC. A configured signer is required. |
 | `quai_submitAuxTemplate` | internal/quaiapi/quai_api.go:2049 | yes | yes | served | (b) | null for a template with a valid 2-of-3 MuSig2 signature, then gossip; no wallet use |
 | `quai_submitKawpowBlock` | internal/quaiapi/quai_api.go:1441 | yes | yes | served | (b) | as quai_submitScryptBlock |
 | `quai_submitScryptBlock` | internal/quaiapi/quai_api.go:1422 | yes | yes | served | (b) | "could not get the pending block body for cache key 0x..." unless this node issued the template; no wallet use |
@@ -281,17 +281,15 @@ Subscriptions are listed as `<namespace>_subscribe` with their name.
 
 ## Where the Rust node answers differently
 
-Each served name answers with go-quai's JSON and error texts over the Go
-oracles (`fixtures/protocol/rpc-parity.json`, `rpc-calls.json`,
-`filters.json`, `qi-rpc.json`, `txpool.json`, `fixtures/native-rpc`).
-What still differs:
+Served means registered in the native dispatcher. The HTTP and WS columns
+describe the Go inventory. Fixtures cover a subset of handler behavior.
 
-- Transports: the Rust node serves every name above over HTTP and
-  WebSocket on one address; a default go-quai node serves `eth_*` and
-  `txpool_*` over WebSocket only.
+- Rust checks the configured namespace list per transport. The signer
+  is IPC-only. Chain import and explicit database compaction currently
+  return unavailable. Test side effects and persistence separately.
 - `quai_clientVersion` and `eth_clientVersion` name the Rust node
   (`quai-rust/v<version>`); `rpc_modules` lists the namespaces the Rust
-  node serves (the same on both transports).
+  node serves on the requested transport.
 - The address UTXO index (`--node.index-address-utxos`, off by default):
   `quai_getOutpointsByAddress` and the
   Qi balances answer from the UTXO set, as an indexing go-quai node does;
@@ -359,7 +357,7 @@ answers them itself); the node never holds keys.
 
 ## Mining phase (class b)
 
-Not ported here: the mining phase comes last. A default go-quai zone node
+Rust mining depends on node configuration. A default go-quai zone node
 builds a pending header on every new head and every second whether or not
 a miner is attached, so most class (b) methods answer on a non-mining node
 (the notes above say what). No wallet needs them: Quais.js and Pelagus

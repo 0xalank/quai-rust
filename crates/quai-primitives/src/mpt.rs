@@ -340,6 +340,42 @@ fn decode(raw: &[u8], depth: usize) -> Result<Link, Error> {
         hash: OnceLock::new(),
     })))
 }
+/// Inspect one hash-addressed secure-trie node, including its inline children.
+/// A downloader must carry the nibble depth across hash links. Decoding every
+/// blob as a root would reject valid leaves or accept impossible paths.
+pub fn inspect_node(
+    raw: &[u8],
+    depth: usize,
+    mut branch: impl FnMut(Hash, usize),
+    mut leaf: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    fn visit(
+        link: &Link,
+        depth: usize,
+        branch: &mut impl FnMut(Hash, usize),
+        leaf: &mut impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match link {
+            Link::Empty => (),
+            Link::Hash(h) => branch(*h, depth),
+            Link::Node(n) => match &n.data {
+                Data::Leaf(_, value) => leaf(value)?,
+                Data::Extension(path, child) => visit(child, depth + path.len(), branch, leaf)?,
+                Data::Branch(children) => {
+                    for child in children.iter() {
+                        visit(child, depth + 1, branch, leaf)?;
+                    }
+                }
+            },
+        }
+        Ok(())
+    }
+    if depth > 0 && raw.len() < 32 {
+        return Err(Error::Invalid("hashed short child"));
+    }
+    visit(&decode(raw, depth)?, depth, &mut branch, &mut leaf)
+}
+
 fn load<R: ReadNodes + ?Sized>(link: &Link, reader: &R, depth: usize) -> Result<Arc<Node>, Error> {
     match link {
         Link::Node(n) => Ok(n.clone()),

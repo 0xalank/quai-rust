@@ -42,6 +42,8 @@ pub struct Options {
     pub to: Option<u64>,
     pub checkpoint_every: u64,
     pub commit_every: u64,
+    /// Minimum age of the active database at a background copy request.
+    pub compact_every: Option<u64>,
     /// At the peers' head less the margin, follow the head through gossip
     /// with go-quai's head choice (tip mode); otherwise poll by number.
     pub gossip: bool,
@@ -51,6 +53,7 @@ pub struct Options {
     /// of such a run. That block and its ancestry are not validated by this
     /// node. None: start only from the genesis or a validated checkpoint.
     pub shadow_bootstrap: Option<Option<quai_primitives::Hash>>,
+    pub state_bootstrap: Option<crate::peer_state::Mode>,
     /// Peers that must agree on the trusted block.
     pub bootstrap_quorum: usize,
     /// Zone blocks the trusted block stays below the best peer head.
@@ -81,6 +84,8 @@ pub struct Options {
     pub builder_rpc: Option<String>,
     /// Stratum v1 server and HTTP/WS dashboard configuration.
     pub stratum: crate::stratum::StratumConfig,
+    /// One-time test balances for a fresh, disconnected local chain.
+    pub dev_fund: Vec<quai_primitives::transaction::Address>,
     /// The transaction pool (with state only).
     pub txpool: crate::cli::TxpoolOptions,
 }
@@ -239,7 +244,69 @@ pub(crate) fn sync_gossip_heads(processor: &mut Processor, node: &PublicNode) {
     }
 }
 
+impl Options {
+    pub(crate) fn standalone(&self) -> bool {
+        self.network == "local" && !self.public && self.peers.is_empty()
+    }
+
+    pub(crate) fn check_local_mode(&self) -> Result<(), String> {
+        if !self.dev_fund.is_empty() && !self.standalone() {
+            return Err("--dev-fund requires --network local --no-public without peers".into());
+        }
+        if self.standalone() {
+            if self.stateless
+                || !self.store
+                || self.state_bootstrap.is_some()
+                || self.shadow_bootstrap.is_some()
+                || self.p2p_publish
+                || self.p2p_relay_service
+                || self.builder_rpc.is_some()
+                || !self.txpool.sharing_clients.is_empty()
+            {
+                return Err("a standalone local chain needs state and storage, without peer publishing, remote builders, transaction sharing or bootstrap".into());
+            }
+            let slice = self.slice[0] << 4 | self.slice[1];
+            if self
+                .dev_fund
+                .iter()
+                .any(|a| a[0] != slice || a[1] & 0x80 != 0)
+            {
+                return Err(
+                    "--dev-fund expects a local Quai account in the configured slice".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_compaction(&self) -> Result<(), String> {
+        if self
+            .compact_every
+            .is_some_and(|n| n == 0 || self.archive || self.stateless)
+        {
+            return Err(
+                "--compact-every needs a positive interval and non-archive stateful sync".into(),
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn check_state_bootstrap(&self) -> Result<(), String> {
+        if self.state_bootstrap.is_some()
+            && (self.stateless || self.shadow_bootstrap.is_some() || self.archive)
+        {
+            return Err("--state-bootstrap needs a stateful compact or full node without shadow mode. Archives require the complete chain".into());
+        }
+        Ok(())
+    }
+}
+
 pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
+    use crate::peer_state::{self, Mode};
+    use quai_primitives::encode_hex;
+    o.check_local_mode()?;
+    let standalone = o.standalone();
+    o.check_state_bootstrap()?;
+    o.check_compaction()?;
     let started = Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -258,14 +325,26 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             crate::processor::describe(&e)
         )
     })?;
-    // Production runs trust no block: refuse a shadow run's checkpoint
-    // before anything else (the processor refuses it too).
-    if o.shadow_bootstrap.is_none() {
+    let state_pin = match o.state_bootstrap {
+        Some(Mode::Pin(pin)) => Some(pin),
+        _ => None,
+    };
+    let mut need_state = state_pin.is_some();
+    // Reject a mismatch before dialing or touching any working state.
+    if o.shadow_bootstrap.is_none() && o.state_bootstrap != Some(Mode::List) {
         let dir = crate::processor::checkpoint_dir(&o.datadir, &chain, !o.stateless);
         let latest =
             crate::checkpoint::list(&dir).map_err(|e| format!("checkpoint directory: {e}"))?;
         if let Some((h, path)) = latest.first() {
-            if let Some((t, at)) = crate::checkpoint::read(path).ok().and_then(|c| c.trusted) {
+            let cp = crate::checkpoint::read(path).map_err(|e| format!("checkpoint {h}: {e}"))?;
+            if cp.peer_anchor.map(|a| a.pin) != state_pin {
+                return Err(format!("checkpoint {h} requires its original validation mode and --state-bootstrap pin. Use a fresh data directory to change modes"));
+            }
+            if state_pin.is_some() && o.to.is_some_and(|to| *h > to) {
+                return Err(format!("checkpoint {h} is above the requested --to height"));
+            }
+            need_state = false;
+            if let Some((t, at)) = cp.trusted {
                 return Err(format!(
                     "checkpoint {h} rejected: it continues a shadow run (a test tool) whose bootstrap trusted zone block {} at {at}; that block and its ancestry were not validated by this node. Without --shadow-bootstrap the node starts only from the genesis or from a checkpoint it validated itself: use another data directory",
                     quai_primitives::encode_hex(&t)
@@ -282,7 +361,7 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
     if o.public {
         peers::public_allowed().map_err(|e| format!("public peers: {e}"))?;
     }
-    if !o.public && peer_addrs.is_empty() {
+    if !o.public && peer_addrs.is_empty() && !standalone {
         return Err("no peers: give --peer or allow public peers".into());
     }
     let mining_enabled =
@@ -303,14 +382,123 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         };
         config.genesis = chain.genesis_hash();
         config.slice = o.slice;
+        // A polling node can answer requests on its existing connections.
+        // Keep its original listen addresses and gossip policy.
+        if !o.stateless && !standalone {
+            config.serve = true;
+        }
+        if !o.stateless || o.state_bootstrap.is_some() {
+            config.genesis_check = true;
+        }
         config.relay_server = o.p2p_relay_service;
-        config.publish = o.p2p_publish || mining_enabled;
-        let key = load_or_create_p2p_key(&o.datadir, log)?;
+        config.publish = !standalone && (o.p2p_publish || mining_enabled);
+        let key = if o.state_bootstrap == Some(Mode::List) {
+            libp2p::identity::Keypair::generate_ed25519()
+        } else {
+            load_or_create_p2p_key(&o.datadir, log)?
+        };
         Arc::new(PublicNode::launch(config, key).map_err(|e| format!("p2p: {e}"))?)
     };
+    node.serve_from(Arc::new(crate::serve::StoreServer::genesis_only(
+        chain.genesis_hash(),
+        chain.location(),
+    )));
+    let mut caches = None;
+    if need_state || o.state_bootstrap == Some(Mode::List) {
+        runtime.spawn(peers::dial_targets_for(
+            node.clone(),
+            peer_addrs.clone(),
+            chain.genesis_hash(),
+            o.public,
+            *log,
+        ));
+        log.info("peer state: asking connected peers for compatible checkpoints");
+        let timeout = if o.public {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(60)
+        };
+        let resume = state_pin.and_then(|pin| peer_state::cached_history(&o.datadir, &chain, pin));
+        let search = if let Some(height) = resume {
+            log.info(&format!("peer state: rechecking cached history at {height}, seeking compatible state providers"));
+            peer_state::Search::CachedHistory
+        } else if let Some(pin) = state_pin {
+            peer_state::Search::Exact(pin)
+        } else {
+            peer_state::Search::Latest
+        };
+        let offers = runtime
+            .block_on(peer_state::discover(
+                &node,
+                search,
+                o.max_peers,
+                timeout,
+                &stop,
+            ))
+            .map_err(|e| format!("state discovery: {e}"))?;
+        let Some(pin) = state_pin else {
+            let entries: Vec<_> = offers
+                .iter()
+                .map(|(peer, offer)| {
+                    serde_json::json!({
+                        "peer": peer.to_string(), "height": offer.height,
+                        "block": encode_hex(&offer.block), "pin": encode_hex(&offer.pin),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "network": o.network, "slice": o.slice, "genesis": encode_hex(&chain.genesis_hash()),
+                    "trust": "unverified offers, verify the manifest pin independently before use",
+                    "offers": entries,
+                })
+            );
+            return Ok(0);
+        };
+        if offers.is_empty() {
+            if resume.is_none() || node.verified_peers().is_empty() {
+                return Err("no connected peer offered the requested checkpoint. Retry with the same pin or choose a separately verified snapshot".into());
+            }
+            log.info(
+                "peer state: resuming from cached history with connected block and trie peers",
+            );
+        }
+        log.warn(&format!("peer state: trusting history through the operator-pinned checkpoint {}. All subsequent blocks will be executed locally", encode_hex(&pin)));
+        let matching = offers.iter().any(|(_, offer)| offer.pin == pin);
+        let preferred = offers
+            .into_iter()
+            .filter_map(|(peer, offer)| (!matching || offer.pin == pin).then_some(peer))
+            .collect();
+        let fetcher = peer_state::PeerPool::new(node.clone(), o.slice, preferred, stop.clone())
+            .with_target(o.to);
+        let shared = Arc::new(
+            quai_consensus::pow::SharedCaches::new(4)
+                .map_err(|e| crate::processor::describe(&e))?,
+        );
+        let stats = runtime
+            .block_on(peer_state::install(
+                chain.clone(),
+                &o.datadir,
+                pin,
+                &fetcher,
+                shared.clone(),
+                &stop,
+                log,
+            ))
+            .map_err(|e| format!("peer state import: {e}"))?;
+        log.info(&format!(
+            "peer state: installed verified checkpoint, {} bytes of new state",
+            stats.total_bytes
+        ));
+        caches = Some(shared);
+    }
     if let Some(trusted) = o.shadow_bootstrap {
         if !o.stateless {
-            return Err("--shadow-bootstrap needs --stateless: peers serve no state (go-quai GetTrieNode is not implemented), so execution has no parent state at the trusted block".into());
+            return Err(
+                "--shadow-bootstrap needs --stateless. Stateful imports use --state-bootstrap"
+                    .into(),
+            );
         }
         log.warn("SHADOW BOOTSTRAP (test tool, not for production): this run starts at a trusted zone block; that block and its whole ancestry are NOT validated by this node. Every block after it passes every stateless check");
         let dir = crate::processor::checkpoint_dir(&o.datadir, &chain, false);
@@ -386,8 +574,23 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         prune_blocks: o.prune_blocks,
         keep_checkpoints: o.keep_checkpoints.max(1),
     };
-    let mut processor = Processor::open(chain.clone(), settings, None, started)?;
+    let mut processor =
+        Processor::open_with_pin(chain.clone(), settings, caches, started, state_pin)?;
+    if let Some(every) = o.compact_every {
+        processor.set_compaction_interval(every)?;
+    }
+    let state_origin = processor.peer_anchor();
+    if let Some(a) = state_origin {
+        log.warn(&format!(
+            "peer state: history through zone {} depends on checkpoint pin {}",
+            a.height,
+            encode_hex(&a.pin)
+        ));
+    }
     processor.set_stop_flag(stop.clone());
+    if standalone {
+        processor.bootstrap_local_devnet(&o.dev_fund, log)?;
+    }
     sync_gossip_heads(&mut processor, &node);
     let start = processor.start();
     let heads = processor.heads().map(|h| h.unwrap_or_default());
@@ -527,14 +730,23 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
         None
     };
     let live_view = live_view.map(|(view, live)| (Arc::new(view), live));
-    // Peers' requests are answered from the block store from now on.
-    if let Some((view, _)) = &live_view {
-        node.serve_from(Arc::new(crate::serve::StoreServer::new(
-            view.share(),
-            chain.genesis_hash(),
-            chain.location(),
-        )));
+    // Any stateful peer with serving enabled can contribute. Reads follow
+    // commits and compaction. Headers-only nodes have no trie reader.
+    let state_service = if standalone {
+        None
+    } else {
+        processor.enable_state_service()
+    };
+    let mut server = if let Some((view, _)) = &live_view {
+        crate::serve::StoreServer::new(view.share(), chain.genesis_hash(), chain.location())
+    } else {
+        crate::serve::StoreServer::genesis_only(chain.genesis_hash(), chain.location())
+    };
+    if let Some(service) = &state_service {
+        server = server.with_trie_reader(Arc::new(service.clone()));
     }
+    let peer_server = Arc::new(server);
+    node.serve_from(peer_server.handle());
     // net_peerCount, admin_nodeInfo, admin_peers and eth_syncing read live node state.
     if let Some((_, live)) = &live_view {
         {
@@ -558,6 +770,15 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             let genesis_hex = quai_primitives::encode_hex(&genesis);
             let datadir = o.datadir.clone();
             let metrics_c = metrics.clone();
+            let validation = if state_origin.is_some() {
+                "stateful-pinned"
+            } else if o.shadow_bootstrap.is_some() {
+                "shadow"
+            } else if o.stateless {
+                "stateless"
+            } else {
+                "stateful"
+            };
             let mode_str = if o.stateless {
                 if o.builder_rpc.is_some() {
                     "builder-relay"
@@ -618,6 +839,18 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
                     "id": peer_id,
                     "name": format!("quai-rust/{}", env!("CARGO_PKG_VERSION")),
                     "mode": mode_str,
+                    "validation": validation,
+                    "stateBootstrap": {
+                        "serving": state_service.is_some(),
+                        "availableHeight": state_service.as_ref().and_then(|s| s.available_height()),
+                        "origin": state_origin.map(|a| serde_json::json!({
+                            "height": a.height, "block": encode_hex(&a.block), "pin": encode_hex(&a.pin)
+                        })),
+                        "offer": state_service.as_ref().and_then(|s| s.current()).map(|a| serde_json::json!({
+                            "height": a.height, "block": encode_hex(&a.block), "pin": encode_hex(&a.pin)
+                        })),
+                        "lastError": state_service.as_ref().and_then(|s| s.last_error()),
+                    },
                     "network": env,
                     "slice": location,
                     "chainId": chain_id,
@@ -761,41 +994,85 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
     } else {
         None
     };
-    let mut source = PeerSource::start(
-        runtime.handle(),
-        node.clone(),
-        peers::Options {
-            start,
-            heads,
-            genesis: chain.genesis_hash(),
-            to: o.to,
-            margin: o.margin,
-            max_peers: o.max_peers,
-            inflight: 3,
-            peers: peer_addrs,
-            public: o.public,
-            // Only a run that follows the head through gossip hands off;
-            // a run with --to fetches by number up to it.
-            handoff: o.gossip && o.public && o.to.is_none(),
-        },
-        *log,
-    )?;
-    metrics.set_peers(source.status());
-    if let Some(listen) = &o.metrics_listen {
-        let listener = runtime
-            .block_on(tokio::net::TcpListener::bind(listen))
-            .map_err(|e| format!("metrics listen {listen}: {e}"))?;
-        log.info(&format!(
-            "metrics: Prometheus text on http://{}/metrics",
-            listener.local_addr().map_err(|e| e.to_string())?
-        ));
-        runtime.spawn(metrics::serve(listener, metrics.clone(), shutdown()));
-    }
-    runtime.spawn(metrics::sample(metrics.clone(), stop.clone()));
-    // Validate on this thread until the source ends, a check fails or a
-    // signal arrives.
-    let mut result = processor.run(&mut source, log);
-    drop(source);
+    let mut result = if standalone {
+        // Only explicit local transactions drive this isolated chain.
+        let coinbase = o.miner.coinbase.unwrap_or_else(|| {
+            let mut c = [0u8; 20];
+            c[0] = chain.spec().address_prefix();
+            c[19] = 1;
+            c
+        });
+        let mut outcome = Ok(());
+        let (view, _) = live_view.as_ref().ok_or("local view unavailable")?;
+        log.info("local devnet: ready for offline transactions");
+        while !stop.load(Ordering::Relaxed) {
+            if let (Some(limit), Some((_, height))) = (o.to, processor.zone_head()) {
+                if height >= limit {
+                    break;
+                }
+            }
+            if let Some(pool) = quai_rpc::view::ChainView::pool_content(view.as_ref(), None) {
+                let txs = pool
+                    .pending
+                    .into_iter()
+                    .flat_map(|(_, pending)| pending)
+                    .map(|p| p.tx)
+                    .collect::<Vec<_>>();
+                if !txs.is_empty() {
+                    match processor.seal_local_block(&txs, coinbase, log) {
+                        Ok(Some(_)) => {
+                            if let Some(m) = &miner {
+                                m.notify_new_head();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        outcome
+    } else {
+        let mut source = PeerSource::start_with_resume(
+            runtime.handle(),
+            node.clone(),
+            peers::Options {
+                start,
+                heads,
+                genesis: chain.genesis_hash(),
+                to: o.to,
+                margin: o.margin,
+                max_peers: o.max_peers,
+                inflight: 3,
+                peers: peer_addrs,
+                public: o.public,
+                // Only a run that follows the head through gossip hands off;
+                // a run with --to fetches by number up to it.
+                handoff: o.gossip && o.public && o.to.is_none(),
+            },
+            *log,
+            processor.peer_resume(),
+        )?;
+        metrics.set_peers(source.status());
+        if let Some(listen) = &o.metrics_listen {
+            let listener = runtime
+                .block_on(tokio::net::TcpListener::bind(listen))
+                .map_err(|e| format!("metrics listen {listen}: {e}"))?;
+            log.info(&format!(
+                "metrics: Prometheus text on http://{}/metrics",
+                listener.local_addr().map_err(|e| e.to_string())?
+            ));
+            runtime.spawn(metrics::serve(listener, metrics.clone(), shutdown()));
+        }
+        runtime.spawn(metrics::sample(metrics.clone(), stop.clone()));
+        // Validate on this thread until the source ends, a check fails or a
+        // signal arrives.
+        processor.run(&mut source, log)
+    };
     sync_gossip_heads(&mut processor, &node);
     // At the peers' head: follow it through gossip.
     if result.is_ok()
@@ -869,6 +1146,7 @@ pub fn run(o: &Options, log: &Log) -> Result<i32, String> {
             return Err(e);
         }
     };
+    drop(peer_server);
     drop(live_view);
     runtime.shutdown_timeout(Duration::from_secs(5));
     let line = node_line(&summary, metrics.peer_head());

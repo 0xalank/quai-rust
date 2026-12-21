@@ -1,5 +1,6 @@
 //! Workshare target/controller arithmetic. Projections alone do not validate PoW.
 use crate::{
+    bigdiv::Quotient,
     rules::{self, Uint},
     Error,
 };
@@ -24,11 +25,41 @@ fn narrow(n: U1024) -> Result<Uint, Error> {
     Ok(n.resize())
 }
 fn qdiv(n: U1024, d: U1024, negative: bool) -> U1024 {
-    let q = n.wrapping_div(&d);
-    if negative && n.wrapping_rem(&d) != U1024::ZERO {
+    let q = n.quotient(&d);
+    // q*d <= n, so this product always fits. An inexact negative update
+    // rounds away from zero, just as the reference's floor division does.
+    if negative && q.wrapping_mul(&d) != n {
         q.wrapping_add(&U1024::ONE)
     } else {
         q
+    }
+}
+#[cfg(test)]
+#[test]
+fn signed_share_division_preserves_full_width_rounding() {
+    let values = [
+        U1024::ZERO,
+        U1024::ONE,
+        U1024::from_u64(2),
+        U1024::from_u64(3),
+        U1024::from_u64(1_500),
+        U1024::from_u64(u64::MAX),
+        U1024::ONE.shl_vartime(128).wrapping_add(&U1024::ONE),
+        U1024::ONE.shl_vartime(256),
+        U1024::ONE.shl_vartime(513).wrapping_sub(&U1024::ONE),
+        U1024::MAX,
+    ];
+    for &n in &values {
+        for &d in &values[1..] {
+            let q = n.wrapping_div(&d);
+            let ceil = if n.wrapping_rem(&d) == U1024::ZERO {
+                q
+            } else {
+                q.wrapping_add(&U1024::ONE)
+            };
+            assert_eq!(qdiv(n, d, false), q);
+            assert_eq!(qdiv(n, d, true), ceil);
+        }
     }
 }
 fn signed_update(
@@ -112,25 +143,21 @@ pub fn kawpow_share_difficulty(
     let mut target = U1024::from_u64(9 * Q).wrapping_sub(&actual);
     let percent = w(diff)
         .wrapping_mul(&U1024::from_u64(10000))
-        .wrapping_div(&w(kaw_diff));
+        .quotient(&w(kaw_diff));
     if percent >= U1024::from_u64(7500) {
         let discounted = if percent >= U1024::from_u64(9000) {
             U1024::from_u64(Q)
         } else {
             U1024::from_u64(9 * Q)
                 .wrapping_mul(&U1024::from_u64(9000).wrapping_sub(&percent))
-                .wrapping_div(&U1024::from_u64(1500))
+                .quotient(&U1024::from_u64(1500))
         };
         target = target.min(discounted);
     }
     if target < U1024::from_u64(Q) {
         return Ok(diff);
     }
-    narrow(
-        w(diff)
-            .wrapping_mul(&U1024::from_u64(Q))
-            .wrapping_div(&target),
-    )
+    narrow(w(diff).wrapping_mul(&U1024::from_u64(Q)).quotient(&target))
 }
 pub fn share_target(
     parent_diff: Uint,
@@ -158,7 +185,7 @@ pub fn share_target(
     }
     let cap = w(parent_kaw)
         .wrapping_mul(&U1024::from_u64(3))
-        .wrapping_div(&U1024::from_u64(4));
+        .quotient(&U1024::from_u64(4));
     let negative = cap > w(parent_diff);
     let delta = if negative {
         cap.wrapping_sub(&w(parent_diff))
@@ -196,9 +223,9 @@ pub fn next_pow_triple(
         return Ok(Triple {
             difficulty: narrow(
                 w(parent_block_diff)
-                    .wrapping_div(&U1024::from_u64(5))
+                    .quotient(&U1024::from_u64(5))
                     .wrapping_mul(&U1024::from_u64(factor))
-                    .wrapping_div(&U1024::from_u64(3)),
+                    .quotient(&U1024::from_u64(3)),
             )?,
             count: u(3 * Q),
             uncled: Uint::ZERO,
@@ -241,7 +268,7 @@ pub fn next_pow_triple(
             w(previous)
                 .wrapping_mul(&U1024::from_u64(period - 1))
                 .wrapping_add(&w(samples))
-                .wrapping_div(&U1024::from_u64(period)),
+                .quotient(&U1024::from_u64(period)),
         )
     };
     Ok(Triple {
@@ -281,9 +308,7 @@ pub fn classify(header: &Header, pow: Hash, p2p_threshold: u16) -> Result<Classi
         if triple.difficulty == Uint::ZERO {
             return Ok(Classification::Invalid);
         }
-        let target = U1024::ONE
-            .shl_vartime(256)
-            .wrapping_div(&w(triple.difficulty));
+        let target = U1024::ONE.shl_vartime(256).quotient(&w(triple.difficulty));
         return Ok(if w(Uint::from_be_bytes(pow)) < target {
             Classification::Valid
         } else {
@@ -313,7 +338,7 @@ pub fn classify(header: &Header, pow: Hash, p2p_threshold: u16) -> Result<Classi
         if diff == Uint::ZERO {
             return Ok(Classification::Invalid);
         }
-        let target = U1024::ONE.shl_vartime(256).wrapping_div(&w(diff));
+        let target = U1024::ONE.shl_vartime(256).quotient(&w(diff));
         if w(Uint::from_be_bytes(pow)) <= target {
             return Ok(Classification::Valid);
         }
@@ -388,12 +413,12 @@ pub fn next_kawpow_difficulty_at(
     }
     let donor = U1024::ONE
         .shl_vartime(256)
-        .wrapping_div(&target)
-        .wrapping_div(&U1024::from_u64(12));
+        .quotient(&target)
+        .quotient(&U1024::from_u64(12));
     narrow(
         w(previous)
             .wrapping_mul(&U1024::from_u64(999))
             .wrapping_add(&donor)
-            .wrapping_div(&U1024::from_u64(1000)),
+            .quotient(&U1024::from_u64(1000)),
     )
 }

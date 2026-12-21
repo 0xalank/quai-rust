@@ -26,9 +26,11 @@ use std::{
 mod account_reader;
 mod aux_reader;
 mod utxo_reader;
+mod verify;
+pub use verify::{verify_complete, verify_complete_with_progress, visit_utxos, TreeRoots};
 const META_MAGIC: &[u8] = b"QUAI-KEYED-EXECUTION-2\n";
 const MAX_LOAD_BYTES: usize = 256 << 20;
-const TREES: [&[u8]; 10] = [
+pub const TREES: [&[u8]; 10] = [
     b"accounts",
     b"account-data",
     b"storage-keys",
@@ -73,13 +75,13 @@ fn metadata(world: &World, utxos: &UtxoState) -> Vec<u8> {
     out.extend(utxos.accumulator());
     out
 }
-fn digest_roots(mut root: impl FnMut(&[u8]) -> Hash) -> Hash {
+fn digest_roots(mut root: impl FnMut(usize, &[u8]) -> Hash) -> Hash {
     let mut h = Sha256::new();
     h.update(META_MAGIC);
-    for name in TREES {
+    for (i, name) in TREES.into_iter().enumerate() {
         h.update([name.len() as u8]);
         h.update(name);
-        h.update(root(name));
+        h.update(root(i, name));
     }
     h.finalize().into()
 }
@@ -92,7 +94,7 @@ pub fn snapshot_digest(snapshot: &Snapshot) -> io::Result<Hash> {
             .all(|k| TREES.contains(&k.as_slice())),
         "unknown execution tree",
     )?;
-    Ok(digest_roots(|name| snapshot.root(name)))
+    Ok(digest_roots(|_, name| snapshot.root(name)))
 }
 fn change(
     w: &mut Workspace<'_, '_>,
@@ -180,6 +182,19 @@ pub fn apply_delta(
     after: &World,
     after_utxos: &UtxoState,
 ) -> io::Result<Commitment> {
+    apply_delta_recording(w, before, before_utxos, after, after_utxos, &mut |_| {})
+}
+/// Report changed contract roots as they are persisted. Their hashes are
+/// embedded in account values, outside the named tries' branch links.
+/// The observer is advisory and its output is usable only after commit.
+pub fn apply_delta_recording(
+    w: &mut Workspace<'_, '_>,
+    before: &World,
+    before_utxos: &UtxoState,
+    after: &World,
+    after_utxos: &UtxoState,
+    storage_changed: &mut dyn FnMut(Hash),
+) -> io::Result<Commitment> {
     complete(before)?;
     complete(after)?;
     let initial = roots(before, before_utxos)?;
@@ -225,6 +240,9 @@ pub fn apply_delta(
             )?;
             let trie = account.storage_trie().map_err(bad)?;
             let root = w.persist_trie(&trie)?;
+            if root != old_root && root != mpt::empty_root() {
+                storage_changed(root);
+            }
             for (key, value) in &account.storage {
                 if *value == [0; 32] {
                     continue;
@@ -362,7 +380,7 @@ pub fn apply_delta(
     )?;
     Ok(Commitment {
         roots: final_roots,
-        digest: digest_roots(|name| w.root(name)),
+        digest: digest_roots(|_, name| w.root(name)),
     })
 }
 struct Cursor<'a> {
@@ -407,9 +425,24 @@ pub fn compact(
     version: Hash,
     dest: &std::path::Path,
 ) -> io::Result<quai_store::state_db::CopyStats> {
+    compact_with_poll(db, version, dest, || Ok(()))
+}
+/// Same copy, with cooperative cancellation for background compaction.
+pub fn compact_with_poll(
+    db: &quai_store::state_db::StateDatabase,
+    version: Hash,
+    dest: &std::path::Path,
+    mut poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<quai_store::state_db::CopyStats> {
+    poll()?;
     let snapshot = db.snapshot(Some(version))?;
     let mut storage = vec![];
+    let mut accounts = 0u64;
     snapshot.scan(b"account-data", usize::MAX, usize::MAX, &mut |_, value| {
+        if accounts.is_multiple_of(1024) {
+            poll()?;
+        }
+        accounts += 1;
         // account_record: address, nonce, balance, storage size, code hash,
         // storage root, slot count.
         need(value.len() == 164, "account record width")?;
@@ -422,7 +455,7 @@ pub fn compact(
     drop(snapshot);
     storage.sort_unstable();
     storage.dedup();
-    db.copy_version(version, &storage, dest)
+    db.copy_version_with_poll(version, &storage, dest, poll)
 }
 /// Materialize a local version with independent EVM/ETX roots and exact raw
 /// Qi membership plus independent MuHash/count. This is not a peer importer.
@@ -1107,6 +1140,7 @@ mod tests {
             let mut forged = c.clone();
             forged.digest = snapshot_digest(&snapshot).unwrap();
             assert!(restore(&snapshot, &forged).is_err());
+            assert!(verify_complete(db.snapshot(Some(v)).unwrap(), &forged).is_err());
             assert_eq!(db.head().unwrap(), Some(a));
         }
         drop(db);
@@ -1141,6 +1175,20 @@ mod tests {
         );
         assert!(nodes > 0);
         let pinned = db.snapshot(Some(a)).unwrap();
+        verify_complete(db.snapshot(Some(a)).unwrap(), &ca).unwrap();
+        assert!(db
+            .stage_nodes(&[(keccak(b"data"), b"data".to_vec())])
+            .is_err());
+        let blobs = pinned.blob_reader();
+        for account in world.accounts().unwrap().values() {
+            if !account.code.is_empty() {
+                assert_eq!(
+                    blobs.get(&keccak(&account.code)).unwrap().as_ref(),
+                    Some(&account.code)
+                );
+            }
+        }
+        drop(blobs);
         let (w, u) = restore(&pinned, &ca).unwrap();
         assert_eq!(w, world);
         equal((w.clone(), u), (world.clone(), utxos.clone()));
@@ -1195,6 +1243,7 @@ mod tests {
             true,
         );
         let (w, u) = restore(&db.snapshot(Some(b)).unwrap(), &cb).unwrap();
+        verify_complete(db.snapshot(Some(b)).unwrap(), &cb).unwrap();
         assert_eq!(w, next);
         equal((w.clone(), u), (next.clone(), changed_u.clone()));
         equal(

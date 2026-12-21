@@ -33,11 +33,9 @@
 //!
 //! `run` then resumes from that checkpoint: from T+1 on every block passes
 //! every stateless check. The heights before T+1 are trusted through their
-//! hash links to T, not checked. The bootstrap needs no state, so it refuses
-//! a run with state: go-quai serves no state over P2P
-//! (`quai/p2p_backend.go` `GetTrieNode` panics "todo"), so the execution
-//! checks (state, ETX, UTXO and receipt roots, gas and state counters) have
-//! no parent state at T.
+//! hash links to T, not checked. This test path has no authenticated
+//! execution or pending-history snapshot. Stateful peer bootstrap uses
+//! `peer_state` and an independently pinned manifest instead.
 use crate::log::Log;
 use crate::peers::{self, Block, PeerSource};
 use crate::processor::{self, BootstrapSeed};

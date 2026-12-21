@@ -713,7 +713,9 @@ pub trait ChainView: Send + Sync + 'static {
         ))
     }
     fn debug_chaindb_compact(&self) -> Result<(), ViewError> {
-        Ok(())
+        Err(ViewError::Unavailable(
+            "database compaction is not configured on this view".into(),
+        ))
     }
 
     // --- Mining & Workshare subscription streams ---

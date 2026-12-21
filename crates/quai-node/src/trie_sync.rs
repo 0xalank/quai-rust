@@ -1,9 +1,8 @@
 //! Checkpoint state-trie, storage-trie, ETX-trie, and contract-bytecode syncer
 //! over the `/quai/1.0.0` `GetTrieNode` / `GetTrieNodes` P2P protocol.
 //!
-//! Starting from a checkpoint block's `evm_root` and `etx_set_root` (typically
-//! ~4,000 blocks behind the chain tip), [`TrieSyncer`] performs a breadth-first
-//! download of all referenced MPT nodes (branch, extension, leaf), every
+//! Starting from independently authenticated tree roots, [`TrieSyncer`]
+//! downloads all referenced MPT nodes (branch, extension, leaf), every
 //! account's storage trie root, and every non-empty contract `codeHash`,
 //! cryptographically verifying `keccak256(blob) == expected_hash` for every
 //! single byte before persisting to a [`TrieSink`].
@@ -24,13 +23,14 @@ pub const EMPTY_CODE_HASH: Hash = [
 const TRIE_NODES_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("checkpoint.trie_nodes.v1");
 
-/// What kind of trie blob a queued hash represents so the BFS walker knows
+/// What kind of trie blob a queued hash represents so the walker knows
 /// whether to parse MPT children / account leaves or treat the blob as opaque bytecode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NodeKind {
     AccountTrie,
     StorageTrie,
     EtxTrie,
+    AuxiliaryTrie,
     ContractCode,
 }
 
@@ -40,6 +40,7 @@ pub struct SyncStats {
     pub account_nodes: u64,
     pub storage_nodes: u64,
     pub etx_nodes: u64,
+    pub auxiliary_nodes: u64,
     pub code_blobs: u64,
     pub total_bytes: u64,
     pub batches_requested: u64,
@@ -47,6 +48,11 @@ pub struct SyncStats {
 
 /// Persistence sink for verified trie nodes and contract bytecode.
 pub trait TrieSink: Send + Sync {
+    /// A resumable sink must return the bytes for revalidation and traversal.
+    /// Write-only sinks deliberately refetch instead of assuming completeness.
+    fn cached(&self, _hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     fn contains(&self, hash: &Hash) -> io::Result<bool>;
     fn put_batch(&mut self, entries: &[(Hash, Vec<u8>)]) -> io::Result<()>;
 }
@@ -94,6 +100,9 @@ impl crate::serve::TrieNodeReader for RedbTrieStore {
 }
 
 impl TrieSink for RedbTrieStore {
+    fn cached(&self, hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+        self.get(hash)
+    }
     fn contains(&self, hash: &Hash) -> io::Result<bool> {
         Ok(self.get(hash)?.is_some())
     }
@@ -128,6 +137,9 @@ pub struct MemoryTrieSink {
 }
 
 impl TrieSink for MemoryTrieSink {
+    fn cached(&self, hash: &Hash) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.nodes.get(hash).cloned())
+    }
     fn contains(&self, hash: &Hash) -> io::Result<bool> {
         Ok(self.nodes.contains_key(hash))
     }
@@ -144,6 +156,11 @@ impl TrieSink for MemoryTrieSink {
 /// peers and deterministic in-memory test peers.
 #[async_trait::async_trait]
 pub trait TrieFetcher: Send + Sync {
+    /// Independent responders that can each work on a different batch.
+    /// A single backing store or peer need only accept one at a time.
+    fn parallel_batches(&self) -> usize {
+        1
+    }
     async fn fetch_batch(&self, hashes: Vec<Hash>) -> io::Result<Vec<(Hash, Vec<u8>)>>;
     async fn fetch_single(&self, hash: Hash) -> io::Result<Option<Vec<u8>>>;
 }
@@ -165,7 +182,7 @@ impl TrieFetcher for P2pTrieFetcher {
     }
 }
 
-/// BFS checkpoint state-trie & bytecode downloader.
+/// Batched, depth-first checkpoint state and bytecode downloader.
 pub struct TrieSyncer {
     batch_size: usize,
     max_retries_per_batch: usize,
@@ -195,336 +212,196 @@ impl TrieSyncer {
         evm_root: Hash,
         etx_root: Hash,
     ) -> io::Result<SyncStats> {
-        let empty_trie = mpt::empty_root();
-        let mut queue: VecDeque<(Hash, NodeKind)> = VecDeque::new();
-        let mut queued: HashSet<Hash> = HashSet::new();
-        let mut kinds: HashMap<Hash, NodeKind> = HashMap::new();
+        self.sync_roots(
+            fetcher,
+            sink,
+            &[
+                (evm_root, NodeKind::AccountTrie),
+                (etx_root, NodeKind::EtxTrie),
+            ],
+        )
+        .await
+    }
 
-        for (root, kind) in [
-            (evm_root, NodeKind::AccountTrie),
-            (etx_root, NodeKind::EtxTrie),
-        ] {
-            if root != Hash::default() && root != empty_trie && queued.insert(root) {
-                kinds.insert(root, kind);
-                queue.push_back((root, kind));
+    /// Walk every requested secure trie, including auxiliary execution trees.
+    /// Presence of a parent in a partial download says nothing about its children.
+    pub async fn sync_roots(
+        &self,
+        fetcher: &dyn TrieFetcher,
+        sink: &mut dyn TrieSink,
+        roots: &[(Hash, NodeKind)],
+    ) -> io::Result<SyncStats> {
+        let mut queue = VecDeque::new();
+        let mut seen = HashSet::new();
+        let empty = mpt::empty_root();
+        for &(hash, kind) in roots {
+            let item = (hash, kind, 0);
+            if hash != Hash::default() && hash != empty && seen.insert(item) {
+                queue.push_back(item);
             }
         }
-
         let mut stats = SyncStats::default();
-        let mut stall_rounds = 0usize;
-
+        let width = self.batch_size * fetcher.parallel_batches().clamp(1, 4);
         while !queue.is_empty() {
-            let mut batch = Vec::with_capacity(self.batch_size.min(queue.len()));
-            while batch.len() < self.batch_size {
-                let Some((h, _)) = queue.pop_front() else {
-                    break;
-                };
-                if sink.contains(&h)? {
-                    continue;
-                }
-                batch.push(h);
+            // The on-disk content store is the durable cache. Limit the
+            // in-memory deduplication window even on multi-million leaf
+            // states. A repeated reference outside the window is rechecked
+            // from disk. Secure-key depth and the account -> storage/code
+            // transition bound traversal independently of this cache.
+            if seen.len() >= 128 * 1024 {
+                seen.clear();
             }
-            if batch.is_empty() {
-                break;
+            let batch = queue.drain(..width.min(queue.len())).collect::<Vec<_>>();
+            let mut blobs = HashMap::new();
+            let mut missing = Vec::new();
+            for (h, _, _) in &batch {
+                if blobs.contains_key(h) {
+                    continue;
+                }
+                if let Some(blob) = sink.cached(h)?.filter(|v| !v.is_empty() && keccak(v) == *h) {
+                    blobs.insert(*h, blob);
+                } else if !missing.contains(h) {
+                    missing.push(*h);
+                }
             }
-
-            stats.batches_requested += 1;
-            let fetched = if batch.len() == 1 {
-                let target = batch[0];
-                match fetcher.fetch_single(target).await? {
-                    Some(blob) => vec![(keccak(&blob), blob)],
-                    None => Vec::new(),
+            let mut attempts = 0;
+            while !missing.is_empty() {
+                // Distinct requests, never duplicate the entire workload
+                // across providers. Keep wire bounds per request, verify
+                // each reply against its own keys, and retry just the gaps.
+                let replies = futures_util::future::join_all(missing.chunks(self.batch_size).map(
+                    |hashes| async move {
+                        if hashes.len() == 1 {
+                            let h = hashes[0];
+                            fetcher
+                                .fetch_single(h)
+                                .await
+                                .map(|v| v.into_iter().map(|v| (h, v)).collect())
+                        } else {
+                            fetcher.fetch_batch(hashes.to_vec()).await
+                        }
+                    },
+                ))
+                .await;
+                stats.batches_requested += replies.len() as u64;
+                let mut fresh = Vec::new();
+                let mut last_error = None;
+                let mut received = HashSet::new();
+                for (keys, answer) in missing.chunks(self.batch_size).zip(replies) {
+                    match answer {
+                        Err(e) => last_error = Some(e),
+                        Ok(entries) => {
+                            for (h, blob) in entries {
+                                if !blob.is_empty()
+                                    && keys.contains(&h)
+                                    && keccak(&blob) == h
+                                    && received.insert(h)
+                                {
+                                    fresh.push((h, blob));
+                                }
+                            }
+                        }
+                    }
                 }
-            } else {
-                let res = fetcher.fetch_batch(batch.clone()).await?;
-                if res.is_empty() && batch.len() == 1 {
-                    Vec::new()
-                } else {
-                    res
-                }
-            };
-
-            let batch_set: HashSet<Hash> = batch.iter().copied().collect();
-            let mut resolved: HashSet<Hash> = HashSet::with_capacity(fetched.len());
-            let mut to_persist: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(fetched.len());
-
-            for (claimed_hash, blob) in fetched {
-                if blob.is_empty() {
+                missing.retain(|h| !received.contains(h));
+                if fresh.is_empty() {
+                    if attempts == self.max_retries_per_batch {
+                        return Err(last_error.unwrap_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!(
+                                    "checkpoint sync missing {} verified blobs in batch",
+                                    missing.len()
+                                ),
+                            )
+                        }));
+                    }
+                    attempts += 1;
+                    // A capped responder may always return only the first item.
+                    missing.rotate_left(1);
                     continue;
                 }
-                let actual = keccak(&blob);
-                if actual != claimed_hash || !batch_set.contains(&actual) || !resolved.insert(actual)
-                {
-                    continue;
-                }
-                let kind = kinds.get(&actual).copied().unwrap_or(NodeKind::StorageTrie);
+                // Persist the successful part even if another peer is needed for the rest.
+                sink.put_batch(&fresh)?;
+                attempts = 0;
+                stats.total_bytes += fresh.iter().map(|(_, v)| v.len() as u64).sum::<u64>();
+                blobs.extend(fresh);
+            }
+            for (h, kind, depth) in batch {
+                let blob = blobs
+                    .get(&h)
+                    .ok_or_else(|| io::Error::other("missing verified blob"))?;
                 match kind {
                     NodeKind::AccountTrie => stats.account_nodes += 1,
                     NodeKind::StorageTrie => stats.storage_nodes += 1,
                     NodeKind::EtxTrie => stats.etx_nodes += 1,
-                    NodeKind::ContractCode => stats.code_blobs += 1,
-                }
-                stats.total_bytes = stats.total_bytes.saturating_add(blob.len() as u64);
-
-                if kind != NodeKind::ContractCode {
-                    let children = extract_mpt_children(&blob, kind)?;
-                    for (child_hash, child_kind) in children {
-                        if child_hash != Hash::default()
-                            && child_hash != empty_trie
-                            && child_hash != EMPTY_CODE_HASH
-                            && queued.insert(child_hash)
-                        {
-                            kinds.insert(child_hash, child_kind);
-                            queue.push_back((child_hash, child_kind));
-                        }
+                    NodeKind::AuxiliaryTrie => stats.auxiliary_nodes += 1,
+                    NodeKind::ContractCode => {
+                        stats.code_blobs += 1;
+                        continue;
                     }
                 }
-                to_persist.push((actual, blob));
-            }
-
-            if !to_persist.is_empty() {
-                sink.put_batch(&to_persist)?;
-                stall_rounds = 0;
-            } else {
-                stall_rounds += 1;
-                if stall_rounds > self.max_retries_per_batch {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "checkpoint trie sync stalled: {} unresolved hashes remain",
-                            batch.len() + queue.len()
-                        ),
-                    ));
-                }
-            }
-
-            // Re-queue any hashes from this batch that the peer did not return
-            // (e.g. truncated by the 2 MiB response byte cap or partial peer view).
-            for h in batch {
-                if !resolved.contains(&h) {
-                    let kind = kinds.get(&h).copied().unwrap_or(NodeKind::StorageTrie);
-                    queue.push_back((h, kind));
+                for child in children(blob, kind, depth)? {
+                    if seen.insert(child) {
+                        // Depth-first batches keep the frontier small for large Qi trees.
+                        queue.push_front(child);
+                    }
                 }
             }
         }
-
         Ok(stats)
     }
 }
 
-/// Extract child 32-byte MPT node hashes (and for account-trie leaves, storage
-/// trie roots and contract bytecode hashes) from an RLP-encoded MPT node.
+type Item = (Hash, NodeKind, usize);
+
+fn children(raw: &[u8], kind: NodeKind, depth: usize) -> io::Result<Vec<Item>> {
+    let mut links = Vec::new();
+    let mut subtries = Vec::new();
+    mpt::inspect_node(
+        raw,
+        depth,
+        |hash, at| links.push((hash, kind, at)),
+        |value| {
+            if kind != NodeKind::AccountTrie {
+                return Ok(());
+            }
+            // Quai appends storageSize to the four Ethereum account fields.
+            if value.len() > 256 {
+                return Err(mpt::Error::Invalid("account RLP width"));
+            }
+            let fields = mpt::rlp_list_items(value)?;
+            if !matches!(fields.len(), 4 | 5) {
+                return Err(mpt::Error::Invalid("account RLP fields"));
+            }
+            let hash = |i: usize| -> Result<Hash, mpt::Error> {
+                fields[i]
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| mpt::Error::Invalid("account hash width"))
+            };
+            let storage = hash(2)?;
+            let code = hash(3)?;
+            if storage != mpt::empty_root() {
+                subtries.push((storage, NodeKind::StorageTrie, 0));
+            }
+            if code != EMPTY_CODE_HASH {
+                subtries.push((code, NodeKind::ContractCode, 0));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    links.extend(subtries);
+    Ok(links)
+}
+
+/// Inspect a root node using the same canonical decoder as the execution engine.
 pub fn extract_mpt_children(node_rlp: &[u8], kind: NodeKind) -> io::Result<Vec<(Hash, NodeKind)>> {
-    let items = rlp_decode_list(node_rlp)?;
-    let mut out = Vec::new();
-    match items.len() {
-        17 => {
-            // Branch node: 16 child slots + 1 optional value slot
-            for child in &items[..16] {
-                collect_child_ref(child, kind, &mut out)?;
-            }
-            if kind == NodeKind::AccountTrie && !items[16].is_empty() {
-                extract_account_leaf_refs(&items[16], &mut out);
-            }
-        }
-        2 => {
-            // Extension (compact flag bit 1 == 0) or Leaf (compact flag bit 1 == 1)
-            let path = rlp_decode_bytes(&items[0])?;
-            let first = *path
-                .first()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty compact path"))?;
-            let is_leaf = (first >> 4) & 2 != 0;
-            if is_leaf {
-                if kind == NodeKind::AccountTrie {
-                    let val = rlp_decode_bytes(&items[1])?;
-                    extract_account_leaf_refs(val, &mut out);
-                }
-            } else {
-                collect_child_ref(&items[1], kind, &mut out)?;
-            }
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected MPT RLP node item count: {}", items.len()),
-            ));
-        }
-    }
-    Ok(out)
-}
-
-fn collect_child_ref(
-    encoded_item: &[u8],
-    kind: NodeKind,
-    out: &mut Vec<(Hash, NodeKind)>,
-) -> io::Result<()> {
-    if encoded_item.is_empty() || encoded_item == [0x80] {
-        return Ok(());
-    }
-    // Embedded inline child node (< 32 bytes) is an RLP list itself
-    if encoded_item[0] >= 0xc0 {
-        let nested = extract_mpt_children(encoded_item, kind)?;
-        out.extend(nested);
-        return Ok(());
-    }
-    let raw = rlp_decode_bytes(encoded_item)?;
-    if raw.len() == 32 {
-        let mut h = [0u8; 32];
-        h.copy_from_slice(raw);
-        out.push((h, kind));
-    }
-    Ok(())
-}
-
-/// Extract storage root (item 2) and code hash (item 3) from an RLP-encoded
-/// Ethereum/Quai state account `[nonce, balance, storageRoot, codeHash, ...]`.
-fn extract_account_leaf_refs(account_rlp: &[u8], out: &mut Vec<(Hash, NodeKind)>) {
-    let Ok(fields) = rlp_decode_list(account_rlp) else {
-        return;
-    };
-    if fields.len() < 4 {
-        return;
-    }
-    if let Ok(storage_root) = rlp_decode_bytes(&fields[2]) {
-        if storage_root.len() == 32 {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(storage_root);
-            out.push((h, NodeKind::StorageTrie));
-        }
-    }
-    if let Ok(code_hash) = rlp_decode_bytes(&fields[3]) {
-        if code_hash.len() == 32 {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(code_hash);
-            if h != EMPTY_CODE_HASH {
-                out.push((h, NodeKind::ContractCode));
-            }
-        }
-    }
-}
-
-fn rlp_read_len(data: &[u8], offset: usize, len_of_len: usize) -> io::Result<(usize, usize)> {
-    if len_of_len == 0 || len_of_len > 8 || offset + len_of_len > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid RLP length"));
-    }
-    if data[offset] == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "non-canonical RLP length",
-        ));
-    }
-    let mut len = 0usize;
-    for &b in &data[offset..offset + len_of_len] {
-        len = len
-            .checked_shl(8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RLP length overflow"))?
-            | usize::from(b);
-    }
-    Ok((offset + len_of_len, len))
-}
-
-fn rlp_next_item(data: &[u8]) -> io::Result<(&[u8], &[u8])> {
-    let first = *data
-        .first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty RLP item"))?;
-    let total = match first {
-        0x00..=0x7f => 1,
-        0x80..=0xb7 => 1 + usize::from(first - 0x80),
-        0xb8..=0xbf => {
-            let (start, len) = rlp_read_len(data, 1, usize::from(first - 0xb7))?;
-            start
-                .checked_add(len)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RLP overflow"))?
-        }
-        0xc0..=0xf7 => 1 + usize::from(first - 0xc0),
-        0xf8..=0xff => {
-            let (start, len) = rlp_read_len(data, 1, usize::from(first - 0xf7))?;
-            start
-                .checked_add(len)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RLP overflow"))?
-        }
-    };
-    if total > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated RLP item",
-        ));
-    }
-    Ok(data.split_at(total))
-}
-
-fn rlp_decode_list(data: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-    let first = *data
-        .first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty RLP list"))?;
-    let (start, payload_len) = match first {
-        0xc0..=0xf7 => (1usize, usize::from(first - 0xc0)),
-        0xf8..=0xff => rlp_read_len(data, 1, usize::from(first - 0xf7))?,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected RLP list",
-            ));
-        }
-    };
-    let end = start
-        .checked_add(payload_len)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RLP list overflow"))?;
-    if end != data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "RLP list length mismatch",
-        ));
-    }
-    let mut cur = &data[start..end];
-    let mut items = Vec::new();
-    while !cur.is_empty() {
-        let (item, rest) = rlp_next_item(cur)?;
-        items.push(item.to_vec());
-        cur = rest;
-    }
-    Ok(items)
-}
-
-fn rlp_decode_bytes(item: &[u8]) -> io::Result<&[u8]> {
-    let first = *item
-        .first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty RLP bytes"))?;
-    match first {
-        0x00..=0x7f => {
-            if item.len() != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trailing bytes in single-byte RLP",
-                ));
-            }
-            Ok(item)
-        }
-        0x80..=0xb7 => {
-            let len = usize::from(first - 0x80);
-            if 1 + len != item.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "RLP short string length mismatch",
-                ));
-            }
-            Ok(&item[1..])
-        }
-        0xb8..=0xbf => {
-            let (start, len) = rlp_read_len(item, 1, usize::from(first - 0xb7))?;
-            if start.checked_add(len) != Some(item.len()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "RLP long string length mismatch",
-                ));
-            }
-            Ok(&item[start..])
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected RLP byte string",
-        )),
-    }
+    Ok(children(node_rlp, kind, 0)?
+        .into_iter()
+        .map(|(h, k, _)| (h, k))
+        .collect())
 }
 
 #[cfg(test)]
@@ -567,10 +444,7 @@ mod tests {
         blobs.insert(code_hash, code.clone());
 
         // 2. Storage trie leaf (>32 bytes so it is hash-referenced)
-        let storage_leaf = trie::list([
-            trie::bytes(&[0x20, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
-            trie::bytes(&[0x11; 32]),
-        ]);
+        let storage_leaf = trie::list([trie::bytes(&[0x20; 33]), trie::bytes(&[0x11; 32])]);
         let storage_root = keccak(&storage_leaf);
         blobs.insert(storage_root, storage_leaf.clone());
 
@@ -581,25 +455,20 @@ mod tests {
             trie::bytes(&storage_root),
             trie::bytes(&code_hash),
         ]);
-        let account_leaf = trie::list([
-            trie::bytes(&[0x20, 0x01, 0x02, 0x03]),
-            trie::bytes(&account_rlp),
-        ]);
+        let account_leaf = trie::list([trie::bytes(&[0x31; 32]), trie::bytes(&account_rlp)]);
         let account_leaf_hash = keccak(&account_leaf);
         blobs.insert(account_leaf_hash, account_leaf.clone());
 
         // Branch root pointing to account_leaf_hash in slot 0
         let mut branch_items: Vec<Vec<u8>> = (0..17).map(|_| trie::bytes(&[])).collect();
         branch_items[0] = trie::bytes(&account_leaf_hash);
+        branch_items[1] = trie::bytes(&account_leaf_hash);
         let evm_root_node = trie::list(branch_items);
         let evm_root = keccak(&evm_root_node);
         blobs.insert(evm_root, evm_root_node.clone());
 
         // 4. ETX trie root
-        let etx_leaf = trie::list([
-            trie::bytes(&[0x20, 0x99, 0x88, 0x77, 0x66]),
-            trie::bytes(&[0x42; 40]),
-        ]);
+        let etx_leaf = trie::list([trie::bytes(&[0x20; 33]), trie::bytes(&[0x42; 40])]);
         let etx_root = keccak(&etx_leaf);
         blobs.insert(etx_root, etx_leaf.clone());
 
@@ -620,8 +489,124 @@ mod tests {
         assert_eq!(stats.etx_nodes, 1);
         assert_eq!(stats.code_blobs, 1);
         assert_eq!(sink.nodes.len(), blobs.len());
+        // Only the root and a damaged child survived. Both must be walked again.
+        sink.nodes.retain(|h, _| *h == evm_root);
+        sink.nodes.insert(account_leaf_hash, vec![0xff]);
+        let resumed = syncer
+            .sync_checkpoint(&peer, &mut sink, evm_root, etx_root)
+            .await
+            .unwrap();
+        assert_eq!(resumed.code_blobs, 1);
+        assert_eq!(
+            resumed.total_bytes,
+            stats.total_bytes - evm_root_node.len() as u64
+        );
+        let cached = syncer
+            .sync_checkpoint(&peer, &mut sink, evm_root, etx_root)
+            .await
+            .unwrap();
+        assert_eq!(cached.batches_requested, 0);
+        assert_eq!(cached.storage_nodes, 1);
         for (h, expected) in &blobs {
             assert_eq!(sink.nodes.get(h), Some(expected));
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_parent_cannot_hide_invalid_or_missing_children() {
+        let first = trie::list([trie::bytes(&[0x31; 32]), trie::bytes(&[17; 32])]);
+        let second = trie::list([trie::bytes(&[0x32; 32]), trie::bytes(&[18; 32])]);
+        let mut branch = vec![trie::bytes(&[]); 17];
+        branch[0] = trie::bytes(&keccak(&first));
+        branch[1] = trie::bytes(&keccak(&second));
+        let root = trie::list(branch);
+        let mut peer = MockPeer {
+            blobs: HashMap::from([
+                (keccak(&root), root.clone()),
+                (keccak(&first), first.clone()),
+                (keccak(&second), first.clone()),
+            ]),
+            max_per_response: 1,
+        };
+        let mut sink = MemoryTrieSink::default();
+        let syncer = TrieSyncer::default();
+        let roots = [(keccak(&root), NodeKind::EtxTrie)];
+        assert!(syncer.sync_roots(&peer, &mut sink, &roots).await.is_err());
+        assert!(sink.nodes.contains_key(&keccak(&first)));
+        assert!(!sink.nodes.contains_key(&keccak(&second)));
+        peer.blobs.clear();
+        peer.blobs.insert(keccak(&second), second);
+        let stats = syncer.sync_roots(&peer, &mut sink, &roots).await.unwrap();
+        assert_eq!(stats.etx_nodes, 3);
+        assert_eq!(stats.batches_requested, 1);
+    }
+
+    #[test]
+    fn invalid_account_or_compact_path_is_rejected() {
+        for path in [vec![0x20; 33], vec![0x40; 33], vec![0x20; 3]] {
+            let node = trie::list([trie::bytes(&path), trie::bytes(&[0xc0])]);
+            assert!(extract_mpt_children(&node, NodeKind::AccountTrie).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn different_peers_can_fill_disjoint_batches_without_accepting_crossed_replies() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        #[derive(Default)]
+        struct Split {
+            requests: AtomicUsize,
+            active: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        let code = |i: u8| vec![i; 9];
+        #[async_trait::async_trait]
+        impl TrieFetcher for Split {
+            fn parallel_batches(&self) -> usize {
+                usize::MAX
+            }
+            async fn fetch_single(&self, _: Hash) -> io::Result<Option<Vec<u8>>> {
+                panic!("unexpected single fetch")
+            }
+            async fn fetch_batch(&self, hashes: Vec<Hash>) -> io::Result<Vec<(Hash, Vec<u8>)>> {
+                assert_eq!(hashes.len(), 2);
+                let n = self.requests.fetch_add(1, SeqCst);
+                let active = self.active.fetch_add(1, SeqCst) + 1;
+                self.peak.fetch_max(active, SeqCst);
+                tokio::task::yield_now().await;
+                self.active.fetch_sub(1, SeqCst);
+                let bytes = |h| {
+                    (0u8..8)
+                        .map(|i| vec![i; 9])
+                        .find(|v| keccak(v) == h)
+                        .unwrap()
+                };
+                let mut reply = vec![(hashes[0], bytes(hashes[0]))];
+                if n < 4 {
+                    // A valid hash from another request and bad bytes for
+                    // our own missing key must both be ignored.
+                    let other = vec![((2 * n + 3) % 8) as u8; 9];
+                    reply.push((keccak(&other), other));
+                    reply.push((hashes[1], vec![9; 9]));
+                } else {
+                    assert!(bytes(hashes[0])[0] % 2 == 1 && bytes(hashes[1])[0] % 2 == 1);
+                    reply.push((hashes[1], bytes(hashes[1])));
+                }
+                Ok(reply)
+            }
+        }
+        let split = Split::default();
+        let mut sink = MemoryTrieSink::default();
+        let roots = (0..8)
+            .map(|i| (keccak(&code(i)), NodeKind::ContractCode))
+            .collect::<Vec<_>>();
+        let stats = TrieSyncer::default()
+            .with_batch_size(2)
+            .sync_roots(&split, &mut sink, &roots)
+            .await
+            .unwrap();
+        assert_eq!(stats.batches_requested, 6);
+        assert_eq!(split.peak.load(SeqCst), 4);
+        assert_eq!(sink.nodes.len(), 8);
+        assert_eq!(stats.total_bytes, 72);
     }
 }

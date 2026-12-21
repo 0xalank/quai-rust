@@ -255,6 +255,7 @@ fn run_refuses_a_shadow_checkpoint_without_the_test_flag() {
     assert!(open(&data, true, true).is_ok());
     // `quai-node run` itself, without the flag, refuses before it syncs.
     let o = quai_node::node::Options {
+        dev_fund: vec![],
         datadir: data.clone(),
         network: "local".into(),
         stateless: true,
@@ -271,8 +272,10 @@ fn run_refuses_a_shadow_checkpoint_without_the_test_flag() {
         to: None,
         checkpoint_every: 1_000,
         commit_every: 1_000,
+        compact_every: None,
         gossip: false,
         shadow_bootstrap: None,
+        state_bootstrap: None,
         bootstrap_quorum: 3,
         bootstrap_depth: 1_000,
         store: true,

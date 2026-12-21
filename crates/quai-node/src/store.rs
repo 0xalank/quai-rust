@@ -1,9 +1,8 @@
 //! Durable replay state under `<datadir>/replay/<environment>-<genesis>/`:
 //!
 //! - `state-<height>.redb`: execution state (`quai_store::state_db`), the
-//!   lazy World, UTXO set, ETX set and lockups. Each file is the compacted
-//!   state of the checkpoint at `<height>`; it then receives the intermediate
-//!   versions until the next checkpoint.
+//!   lazy World, UTXO set, ETX set and lockups. A file can hold multiple
+//!   recovery points. The checkpoint names both the file and exact version.
 //! - `past.redb`: the redemption and trim history that execution reads at
 //!   fixed depths (`historical::History`): External transactions and created
 //!   UTXO keys per zone height, pruned below the deepest lock period and the
@@ -32,6 +31,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub(crate) mod compaction;
+mod transfer;
+pub(crate) use transfer::PendingSource;
 
 fn bad(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
@@ -957,7 +960,8 @@ pub fn datadir_disk_usage(datadir: &Path, environment: &str, genesis: &Hash) -> 
             let len = meta.len();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name == "headers.redb" {
+            if name == "headers.redb" || (name.starts_with("headers-v2") && name.ends_with(".redb"))
+            {
                 u.light_headers_bytes = u.light_headers_bytes.saturating_add(len);
             } else {
                 u.other_bytes = u.other_bytes.saturating_add(len);
@@ -978,8 +982,8 @@ pub fn datadir_disk_usage(datadir: &Path, environment: &str, genesis: &Hash) -> 
 pub struct StateStore {
     dir: PathBuf,
     profile: Hash,
-    db: StateDatabase,
-    /// Checkpoint height whose state file is the working database.
+    db: Arc<StateDatabase>,
+    /// Height identifying the working database, possibly older than its checkpoint.
     pub file_height: u64,
     /// Last committed version and its commitment.
     pub version: Hash,
@@ -995,14 +999,113 @@ pub fn profile(environment: &str, genesis: &Hash) -> Hash {
 fn empty_commitment_check(c: &Commitment) -> bool {
     c.roots.accounts == 0 && c.roots.utxo_count == 0
 }
+/// Read-only access to versions of the active archive without acquiring
+/// another exclusive writer lease. Reads pin their own redb transactions.
+#[derive(Clone)]
+pub(crate) struct ArchiveReader {
+    file_height: u64,
+    db: Arc<StateDatabase>,
+}
+impl ArchiveReader {
+    pub fn world(
+        &self,
+        entry: &crate::blockstore::StateVersionEntry,
+        number: u64,
+        hash: &Hash,
+    ) -> io::Result<quai_execution::evm::state::World> {
+        if entry.file_height != self.file_height {
+            return Err(bad("archive points at a different state database"));
+        }
+        let snapshot = self.db.snapshot(Some(entry.version))?;
+        if snapshot.metadata()? != metadata(number, hash, &entry.commitment) {
+            return Err(bad("archive version does not belong to requested block"));
+        }
+        let (world, _) =
+            state_store::restore_sparse(Arc::new(Mutex::new(snapshot)), &entry.commitment)?;
+        Ok(world)
+    }
+}
+
 impl StateStore {
+    pub(crate) fn archive_reader(&self) -> ArchiveReader {
+        ArchiveReader {
+            file_height: self.file_height,
+            db: self.db.clone(),
+        }
+    }
+    pub(crate) fn snapshot(&self, version: Hash) -> io::Result<quai_store::state_db::Snapshot> {
+        self.db.snapshot(Some(version))
+    }
+
+    /// Resolve the state file independently of the checkpoint block. Older
+    /// archive writers only persisted the file locator in the block index.
+    pub(crate) fn open_checkpoint(
+        dir: &Path,
+        profile: Hash,
+        cp: &crate::checkpoint::Checkpoint,
+        reader: Option<&crate::blockstore::StoreReader>,
+    ) -> io::Result<Self> {
+        use crate::blockstore::{self, BlockStore, StateVersionEntry};
+        let s = cp
+            .state
+            .as_ref()
+            .ok_or_else(|| bad("missing state section"))?;
+        let commitment = Commitment {
+            roots: Roots {
+                evm: s.evm,
+                etx: s.etx,
+                utxo: s.utxo,
+                accounts: s.accounts,
+                utxo_count: s.utxo_count,
+            },
+            digest: s.digest,
+        };
+        let file = match s.file_height {
+            Some(file) => file,
+            None if state_path(dir, cp.height).is_file() => cp.height,
+            None if blockstore::path(dir).is_file() => {
+                let owned;
+                let index = if let Some(r) = reader {
+                    r
+                } else {
+                    owned = BlockStore::open(&blockstore::path(dir), true)?.reader()?;
+                    &owned
+                };
+                let entry = index
+                    .state_version_at(cp.height)?
+                    .ok_or_else(|| bad("missing state file and archive version"))?;
+                let expected = StateVersionEntry {
+                    file_height: entry.file_height,
+                    version: s.version,
+                    commitment: commitment.clone(),
+                };
+                if entry != expected
+                    || entry.file_height > cp.height
+                    || index.hash_at(cp.height)? != Some(cp.block)
+                {
+                    return Err(bad("archive index does not match checkpoint"));
+                }
+                entry.file_height
+            }
+            None => cp.height,
+        };
+        let store = Self::open(dir, profile, file, s.version, commitment)?;
+        let snapshot = store.db.snapshot(Some(s.version))?;
+        if snapshot.metadata()? != metadata(cp.height, &cp.block, &store.commitment) {
+            return Err(bad(
+                "checkpoint version does not belong to checkpoint block",
+            ));
+        }
+        Ok(store)
+    }
+
     /// A new state file at height 0 holding the empty genesis state.
     pub fn create_genesis(dir: &Path, profile: Hash, genesis: Hash) -> io::Result<Self> {
         let path = state_path(dir, 0);
         if path.exists() {
             fs::remove_file(&path)?;
         }
-        let db = StateDatabase::open(&path, profile)?;
+        let db = Arc::new(StateDatabase::open(&path, profile)?);
         let empty = quai_consensus::zone_execution::State::default();
         let mut commitment = None;
         let commit = db.commit_prepared(db.head()?, None, genesis, true, |w| {
@@ -1042,7 +1145,7 @@ impl StateStore {
         if !path.is_file() {
             return Err(bad(format!("missing state file {}", path.display())));
         }
-        let db = StateDatabase::open(&path, profile)?;
+        let db = Arc::new(StateDatabase::open(&path, profile)?);
         Ok(Self {
             dir: dir.to_path_buf(),
             profile,
@@ -1076,23 +1179,30 @@ impl StateStore {
         base: &quai_consensus::zone_execution::State,
         current: &quai_consensus::zone_execution::State,
     ) -> io::Result<()> {
+        self.commit_recording(height, block, base, current, &mut |_| {})
+    }
+    pub(crate) fn commit_recording(
+        &mut self,
+        height: u64,
+        block: Hash,
+        base: &quai_consensus::zone_execution::State,
+        current: &quai_consensus::zone_execution::State,
+        storage_changed: &mut dyn FnMut(Hash),
+    ) -> io::Result<()> {
         let mut commitment = None;
         // The index key binds the parent version too, so runs that commit at
         // different heights never claim the same key for different versions.
-        let key: Hash = Sha256::new()
-            .chain_update(block)
-            .chain_update(self.version)
-            .finalize()
-            .into();
+        let key = version_key(block, self.version);
         let commit =
             self.db
                 .commit_prepared(self.db.head()?, Some(self.version), key, true, |w| {
-                    let c = state_store::apply_delta(
+                    let c = state_store::apply_delta_recording(
                         w,
                         &base.world,
                         &base.utxos,
                         &current.world,
                         &current.utxos,
+                        storage_changed,
                     )?;
                     let meta = metadata(height, &block, &c);
                     commitment = Some(c);
@@ -1121,7 +1231,7 @@ impl StateStore {
         if db.head()? != Some(self.version) {
             return Err(bad("compacted state head"));
         }
-        self.db = db;
+        self.db = Arc::new(db);
         self.file_height = height;
         Ok(stats)
     }
@@ -1129,7 +1239,15 @@ impl StateStore {
         &self.commitment.roots
     }
 }
-fn metadata(height: u64, block: &Hash, c: &Commitment) -> Vec<u8> {
+pub(crate) fn version_key(block: Hash, parent: Hash) -> Hash {
+    Sha256::new()
+        .chain_update(block)
+        .chain_update(parent)
+        .finalize()
+        .into()
+}
+
+pub(crate) fn metadata(height: u64, block: &Hash, c: &Commitment) -> Vec<u8> {
     let mut out = b"quai-node-replay-version-1\n".to_vec();
     out.extend(height.to_be_bytes());
     out.extend(block);
@@ -1197,6 +1315,67 @@ mod past_v2_tests {
             etx_type,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn portable_pending_only_covers_durable_future_work_at_the_pivot() {
+        let dir = temp_dir("transfer");
+        let mut past = PastDb::open(&dir.join("source.redb")).unwrap();
+        let point = OutPoint {
+            hash: [9; 32],
+            index: 7,
+        };
+        let at = 1 + LOCK_PERIODS[0];
+        for h in [1, at, at + 1] {
+            past.record(
+                h,
+                vec![
+                    mk_etx(2, [0; 20], 11, vec![]),
+                    mk_etx(1, [0; 20], 23, vec![3; 33]),
+                ],
+                vec![(point, 0), (point, 5)],
+            );
+        }
+        past.flush().unwrap();
+        let mut encoded = vec![];
+        past.reader().export_pending(at, &mut encoded).unwrap();
+        let mut target = PastDb::open(&dir.join("target.redb")).unwrap();
+        let mut corrupt = encoded.clone();
+        corrupt[17] = 12; // unknown tier
+        for input in [
+            &encoded[..encoded.len() - 1],
+            &corrupt,
+            &[encoded.clone(), vec![0]].concat(),
+        ] {
+            assert!(target.import_pending(at, &mut &input[..]).is_err());
+            assert!(target.range().unwrap().is_none());
+        }
+        target.import_pending(at, &mut &encoded[..]).unwrap();
+        assert_eq!(target.range().unwrap(), Some((1, at)));
+        assert!(target.unlocks_for_tier(at, 0).is_err());
+        assert_eq!(
+            target.unlocks_for_tier(at + LOCK_PERIODS[0], 0).unwrap()[0].value,
+            [11]
+        );
+        assert_eq!(
+            target.unlocks_for_tier(1 + LOCK_PERIODS[3], 3).unwrap()[0].value,
+            [23]
+        );
+        assert_eq!(
+            target.trims_at(at + TRIM_DEPTHS[5], 5).unwrap().unwrap(),
+            [point]
+        );
+        assert!(target
+            .unlocks_for_tier(at + 1 + LOCK_PERIODS[0], 0)
+            .is_err());
+        let mut roundtrip = vec![];
+        target.reader().export_pending(at, &mut roundtrip).unwrap();
+        assert_eq!(encoded, roundtrip);
+        assert!(target.import_pending(at, &mut &encoded[..]).is_err());
+        past.prune_to_checkpoint(at + 1).unwrap();
+        assert!(past.reader().export_pending(at, &mut vec![]).is_err());
+        drop((target, past));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

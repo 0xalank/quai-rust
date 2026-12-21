@@ -20,6 +20,8 @@ Commands:
             receipts, logs, state, calls
   run       Sync a zone slice from go-quai peers, validate and store every
             block, follow the peers' head, and serve RPC, mining/Stratum and metrics
+  state-pin Print the latest execution checkpoint's manifest pin as JSON
+            from a stopped independent genesis replay, without networking
   light     Run a zero-state Helios-style light client (header-only P2P sync,
             MPT proof-verified JSON-RPC via --upstream-rpc) and/or a zero-storage
             mining node (--mine-workshares or --builder-rpc with Stratum v1)
@@ -47,6 +49,8 @@ Replay options:
   --resume              Continue from the latest checkpoint, after checking it
   --checkpoint-every <N>  Zone heights between checkpoints (default: 10000)
   --commit-every <N>    Zone heights between state commits (default: 1000)
+  --compact-every <N>   Start a background state copy at the first checkpoint
+                        after N heights in a file. Requires --state for replay.
   --store               Keep the accepted blocks in the block store
                         (<checkpoint dir>/blocks.redb) for `rpc`
   --no-report           Do not write <datadir>/replay/last.json
@@ -98,9 +102,9 @@ Run options:
   --no-store            Keep no block store (about 50 KB per zone block);
                         needs --rpc-listen off. For a long shadow run
   --archive             Persist per-height state versions for historical RPC reads
-  --compact             Low-storage full node preset: keeps live state tries, UTXO
-                        set, compact scheduled lookbacks, single compacted checkpoint,
-                        and the last 1,000 canonical blocks (~3-5 GB flat forever)
+  --compact             Keep live state, lookbacks and 1,000 recent blocks.
+                        Commit every 500, checkpoint every 2,000, and start
+                        background compaction after 8,000 heights by default.
   --compact-miner       Low-storage full-block mining preset: keeps only the active
                         live state tries (compacted, 1 checkpoint) and recent canonical
                         blocks (default 256), enables stateful mining & P2P publishing
@@ -131,6 +135,15 @@ Run options:
   --stratum-api-ws-origins <CSV>  Allowed WebSocket origins for /api/ws
   --stratum-auth-token <TOKEN>    Require constant-time auth token in mining.authorize
   --stratum-subshares             Broadcast D/128 KawPoW sub-shares to propagate local txs
+  --dev-fund <address>   Pre-fund a test account on a fresh, standalone local
+                         node only (--network local --no-public, no peers).
+                         Repeat for additional local addresses.
+  --state-bootstrap <list|PIN>
+                        List available peer snapshots and exit, or use a
+                        separately verified 0x-prefixed manifest hash with
+                        a fresh state directory. Repeat the pin on restart.
+                        Trusts history through the checkpoint. Every later
+                        block is executed. No automatic peer trust.
   --shadow-bootstrap <HASH|auto>
                         TEST TOOL for the shadow run, not for production.
                         With --stateless and an empty data directory, start
@@ -149,7 +162,7 @@ Run options:
                         as canonical (default: 3)
   --shadow-bootstrap-depth <N>  Zone blocks the trusted block stays below
                         the best peer head (default: 1000)
-  --jobs, --to, --progress, --checkpoint-every, --commit-every as for replay
+  --jobs, --to, --progress, --checkpoint-every, --commit-every, --compact-every as for replay
 
 Observe options:
   --seconds <N>         Stop after N seconds (default: 1800)
@@ -159,7 +172,7 @@ Light options:
                         quai_getProof / quai_getCode / receipts and cryptographically
                         verified against locally PoW-validated header roots
   --light-max-headers <N>  Maximum canonical headers kept locally (default: 4096)
-  --light-checkpoint <N>   Anchor header-only sync at PoW-verified height N
+  --light-checkpoint <N>   Pin height N with QUAI_LIGHT_CHECKPOINT_HASH (32-byte hex)
   Also accepts --rpc-listen, --metrics-listen, --peer, --no-public, --p2p-publish,
   --ipc-path, --rpc-*, --mine, --mine-workshares, --builder-rpc, --coinbase,
   --miner-*, and --stratum* options.
@@ -190,7 +203,7 @@ checkpoint (a second signal stops at once).
 Configuration file keys: datadir, network, slice, log_level,
 rpc.listen, rpc.ipc_path, rpc.http_api, rpc.ws_api, rpc.cors_domain, rpc.vhosts,
 metrics.listen, sync.stateless, sync.jobs, sync.margin, sync.max_peers,
-sync.public, sync.peers, sync.checkpoint_every, sync.commit_every,
+sync.public, sync.peers, sync.checkpoint_every, sync.commit_every, sync.compact_every,
 sync.archive, sync.index_address_utxos, sync.prune_blocks,
 p2p.relay_service, p2p.publish,
 txpool.enabled, txpool.sharing_clients, txpool.sync_tx_with_return,
@@ -208,6 +221,7 @@ Exit status: 0 all checks passed, 1 a check failed, 2 usage or setup error,
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
     Help,
+    StatePin([u8; 2]),
     /// `observe` for this many seconds.
     Observe(u64),
     Run(crate::node::Options),
@@ -306,6 +320,7 @@ pub struct ReplayArgs {
     pub resume: bool,
     pub checkpoint_every: u64,
     pub commit_every: u64,
+    pub compact_every: Option<u64>,
     pub store: bool,
     pub pow_dag: DagMode,
 }
@@ -388,6 +403,7 @@ struct Flags {
     resume: bool,
     checkpoint_every: Option<u64>,
     commit_every: Option<u64>,
+    compact_every: Option<u64>,
     listen: Option<String>,
     stateless: bool,
     rpc_listen: Option<String>,
@@ -401,6 +417,7 @@ struct Flags {
     max_peers: Option<usize>,
     pow_dag: Option<DagMode>,
     shadow_bootstrap: Option<Option<quai_primitives::Hash>>,
+    state_bootstrap: Option<crate::peer_state::Mode>,
     bootstrap_quorum: Option<usize>,
     bootstrap_depth: Option<u64>,
     no_txpool: bool,
@@ -448,15 +465,18 @@ struct Flags {
     stratum_api_ws_origins: Option<Vec<String>>,
     stratum_auth_token: Option<String>,
     stratum_subshares: bool,
+    dev_fund: Vec<quai_primitives::transaction::Address>,
 }
 const REPLAY_ONLY: &[&str] = &["--state", "--store", "--resume", "--no-report", "--pow-dag"];
 const RUN_ONLY: &[&str] = &[
+    "--dev-fund",
     "--stateless",
     "--no-gossip",
     "--no-store",
     "--margin",
     "--max-peers",
     "--shadow-bootstrap",
+    "--state-bootstrap",
     "--shadow-bootstrap-quorum",
     "--shadow-bootstrap-depth",
     "--archive",
@@ -501,7 +521,6 @@ const LIGHT_ONLY: &[&str] = &[
     "--light-checkpoint",
 ];
 const RPC_AND_RUN: &[&str] = &[
-    "--slice",
     "--ipc-path",
     "--rpc-http-api",
     "--rpc-ws-api",
@@ -514,6 +533,7 @@ const SYNC: &[&str] = &[
     "--progress",
     "--checkpoint-every",
     "--commit-every",
+    "--compact-every",
 ];
 
 pub fn parse(args: &[String]) -> Result<Args, String> {
@@ -541,6 +561,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 | "--progress"
                 | "--checkpoint-every"
                 | "--commit-every"
+                | "--compact-every"
                 | "--listen"
                 | "--rpc-listen"
                 | "--metrics-listen"
@@ -548,6 +569,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 | "--margin"
                 | "--max-peers"
                 | "--shadow-bootstrap"
+                | "--state-bootstrap"
+                | "--dev-fund"
                 | "--shadow-bootstrap-quorum"
                 | "--shadow-bootstrap-depth"
                 | "--seconds"
@@ -619,6 +642,20 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--peer" => f.peers.push(v),
             "--to" => f.to = Some(number("--to", &v)?),
             "--margin" => f.margin = Some(number("--margin", &v)?),
+            "--state-bootstrap" => {
+                use crate::peer_state::Mode;
+                if f.state_bootstrap.is_some() {
+                    return Err("only one --state-bootstrap may be specified".into());
+                }
+                f.state_bootstrap = Some(if v == "list" {
+                    Mode::List
+                } else {
+                    let pin: quai_primitives::Hash = quai_primitives::decode_hex(&v)
+                        .ok().and_then(|v| v.try_into().ok()).filter(|h| *h != [0;32])
+                        .ok_or("--state-bootstrap requires list or an independently verified 32-byte 0x manifest pin")?;
+                    Mode::Pin(pin)
+                });
+            }
             "--shadow-bootstrap" => {
                 f.shadow_bootstrap =
                     Some(if v == "auto" {
@@ -740,13 +777,16 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--stratum-api-ws-origins" => f.stratum_api_ws_origins = Some(parse_csv(&v)),
             "--stratum-auth-token" => f.stratum_auth_token = Some(v),
             "--stratum-subshares" => f.stratum_subshares = true,
-            "--checkpoint-every" | "--commit-every" => {
+            "--dev-fund" => f.dev_fund.push(parse_address("--dev-fund", &v)?),
+            "--checkpoint-every" | "--commit-every" | "--compact-every" => {
                 let n: u64 = number(&flag, &v)?;
                 if n == 0 {
                     return Err(format!("{flag} must be at least 1"));
                 }
                 if flag == "--checkpoint-every" {
                     f.checkpoint_every = Some(n);
+                } else if flag == "--compact-every" {
+                    f.compact_every = Some(n);
                 } else {
                     f.commit_every = Some(n);
                 }
@@ -809,6 +849,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         &["rpc", "run"],
     )?;
     belongs(RPC_AND_RUN, &["rpc", "run", "light"])?;
+    belongs(&["--slice"], &["rpc", "run", "light", "state-pin"])?;
     let slice = match f.slice {
         Some(s) => s,
         None => match config.text("slice")? {
@@ -854,7 +895,11 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     }
     let command = match command_name.as_str() {
         "help" => Command::Help,
+        "state-pin" => Command::StatePin(slice),
         "observe" => Command::Observe(f.seconds.unwrap_or(1800)),
+        "replay" if f.compact_every.is_some() && !f.state => {
+            return Err("--compact-every requires replay --state".into());
+        }
         "replay" => Command::Replay(ReplayArgs {
             export: f.export.take().ok_or("replay needs --export <DIR>")?,
             to: f.to,
@@ -865,6 +910,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             resume: f.resume,
             checkpoint_every: f.checkpoint_every.unwrap_or(10_000),
             commit_every: f.commit_every.unwrap_or(1_000),
+            compact_every: f.compact_every,
             store: f.store,
             pow_dag: f.pow_dag.unwrap_or(DagMode::Light),
         }),
@@ -903,6 +949,13 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 f.compact_miner || config.flag("sync.compact_miner")?.unwrap_or(false);
             let compact =
                 compact_miner || f.compact || config.flag("sync.compact")?.unwrap_or(false);
+            let stateless = f.stateless || config.flag("sync.stateless")?.unwrap_or(false);
+            let compact_every = match f.compact_every {
+                Some(n) => Some(n),
+                None => config
+                    .number("sync.compact_every")?
+                    .or((compact && !stateless).then_some(8_000)),
+            };
             let miner = MinerOptions {
                 enabled: f.mine || compact_miner || config.flag("miner.enabled")?.unwrap_or(false),
                 workshares_only: f.mine_workshares
@@ -979,10 +1032,12 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 ..default_stratum
             };
             let o = crate::node::Options {
+                dev_fund: f.dev_fund,
                 datadir: datadir.clone(),
                 network: network.clone(),
                 slice,
-                stateless: f.stateless || config.flag("sync.stateless")?.unwrap_or(false),
+                stateless,
+                compact_every,
                 jobs,
                 progress: Duration::from_secs(f.progress.unwrap_or(10)),
                 rpc_listen: match f.rpc_listen.or(config.text("rpc.listen")?) {
@@ -1024,6 +1079,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 },
                 gossip: !f.no_gossip,
                 shadow_bootstrap: f.shadow_bootstrap,
+                state_bootstrap: f.state_bootstrap,
                 bootstrap_quorum: f.bootstrap_quorum.unwrap_or(crate::bootstrap::QUORUM),
                 bootstrap_depth: f.bootstrap_depth.unwrap_or(crate::bootstrap::DEPTH),
                 store: !f.no_store,
@@ -1069,8 +1125,11 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 );
             }
             if o.shadow_bootstrap.is_some() && !o.stateless {
-                return Err("--shadow-bootstrap needs --stateless: peers serve no state, so execution has no parent state at the trusted block".into());
+                return Err("--shadow-bootstrap needs --stateless. Use --state-bootstrap for a pinned execution checkpoint".into());
             }
+            o.check_local_mode()?;
+            o.check_state_bootstrap()?;
+            o.check_compaction()?;
             Command::Run(o)
         }
         "light" => {
@@ -1390,6 +1449,32 @@ pub fn main_with(args: &[String]) -> i32 {
             print!("{USAGE}");
             0
         }
+        Command::StatePin(slice) => {
+            let result = crate::spec::Chain::for_environment_and_location(&args.network, slice)
+                .map_err(|e| crate::processor::describe(&e))
+                .and_then(|chain| {
+                    crate::peer_state::local_pin(&chain, &args.datadir)
+                        .map(|offer| (chain, offer))
+                        .map_err(|e| e.to_string())
+                });
+            match result {
+                Ok((chain, offer)) => {
+                    use quai_primitives::encode_hex;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "network": args.network, "slice": slice, "genesis": encode_hex(&chain.genesis_hash()),
+                            "height": offer.height, "block": encode_hex(&offer.block), "pin": encode_hex(&offer.pin),
+                        })
+                    );
+                    0
+                }
+                Err(e) => {
+                    log.error(&format!("state-pin: {e}"));
+                    2
+                }
+            }
+        }
         Command::Observe(seconds) => match crate::tip::observe(seconds, &log) {
             Ok(code) => code,
             Err(e) => {
@@ -1444,6 +1529,7 @@ pub fn main_with(args: &[String]) -> i32 {
                 resume: r.resume,
                 checkpoint_every: r.checkpoint_every,
                 commit_every: r.commit_every,
+                compact_every: r.compact_every,
                 store: r.store,
                 pow_dag: r.pow_dag,
             };
@@ -1497,6 +1583,137 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
     #[test]
+    fn test_funds_require_an_isolated_local_quai_account() {
+        let a = "0x0011223344556677889900112233445566778899";
+        let b = "0x0044223344556677889900112233445566778899";
+        let Command::Run(o) = parse(&args(&[
+            "run",
+            "--network",
+            "local",
+            "--no-public",
+            "--compact",
+            "--dev-fund",
+            a,
+            "--dev-fund",
+            b,
+        ]))
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        assert!(o.standalone());
+        assert_eq!(o.dev_fund.len(), 2);
+        for env in ["colosseum", "garden", "orchard", "lighthouse"] {
+            assert!(parse(&args(&[
+                "run",
+                "--network",
+                env,
+                "--no-public",
+                "--dev-fund",
+                a
+            ]))
+            .is_err());
+        }
+        for extra in [
+            vec!["--peer", "/ip4/127.0.0.1/tcp/7333"],
+            vec!["--stateless"],
+            vec!["--p2p-publish"],
+            vec!["--txpool-sharing-clients", "ws://127.0.0.1:8545"],
+            vec!["--state-bootstrap", "list"],
+            vec!["--dev-fund", "0x0081223344556677889900112233445566778899"],
+            vec!["--dev-fund", "0x0122223344556677889900112233445566778899"],
+        ] {
+            let mut flags = vec!["run", "--network", "local", "--no-public", "--dev-fund", a];
+            flags.extend(extra);
+            assert!(parse(&args(&flags)).is_err(), "{flags:?}");
+        }
+        assert!(parse(&args(&["run", "--network", "local", "--dev-fund", a])).is_err());
+    }
+
+    #[test]
+    fn compaction_is_independent_of_commit_and_recovery_intervals() {
+        let intervals = |argv: &[&str]| {
+            let Command::Run(o) = parse(&args(argv)).unwrap().command else {
+                panic!("expected run")
+            };
+            (o.commit_every, o.checkpoint_every, o.compact_every)
+        };
+        assert_eq!(intervals(&["run", "--compact"]), (500, 2_000, Some(8_000)));
+        assert_eq!(
+            intervals(&["run", "--compact-miner"]),
+            (500, 2_000, Some(8_000))
+        );
+        assert_eq!(intervals(&["run", "--archive"]).2, None);
+        assert_eq!(intervals(&["run", "--compact", "--stateless"]).2, None);
+        assert_eq!(
+            intervals(&[
+                "run",
+                "--compact",
+                "--compact-every",
+                "12345",
+                "--checkpoint-every",
+                "500"
+            ]),
+            (500, 500, Some(12345))
+        );
+        let file = std::env::temp_dir().join(format!("quai-compact-{}.toml", std::process::id()));
+        std::fs::write(&file, "[sync]\ncompact = true\ncompact_every = 12121\n").unwrap();
+        let config = format!("--config={}", file.display());
+        assert_eq!(intervals(&[&config, "run"]).2, Some(12121));
+        assert_eq!(
+            intervals(&[&config, "run", "--compact-every", "23"]).2,
+            Some(23)
+        );
+        std::fs::remove_file(file).unwrap();
+        for argv in [
+            vec!["run", "--compact-every", "0"],
+            vec!["run", "--archive", "--compact-every", "40"],
+            vec!["run", "--stateless", "--compact-every", "40"],
+            vec!["replay", "--export", "/x", "--compact-every", "40"],
+            vec!["rpc", "--compact-every", "40"],
+        ] {
+            assert!(parse(&args(&argv)).is_err(), "{argv:?}");
+        }
+    }
+    #[test]
+    fn peer_state_requires_an_explicit_manifest_pin_or_discovery() {
+        use crate::peer_state::Mode;
+        let pin = quai_primitives::encode_hex(&[8; 32]);
+        for (value, expected) in [("list", Mode::List), (pin.as_str(), Mode::Pin([8; 32]))] {
+            let Command::Run(o) = parse(&args(&["run", "--compact", "--state-bootstrap", value]))
+                .unwrap()
+                .command
+            else {
+                panic!("expected run")
+            };
+            assert_eq!(o.state_bootstrap, Some(expected));
+        }
+        for flags in [
+            vec!["run", "--state-bootstrap", "auto"],
+            vec!["run", "--state-bootstrap", "0x1234"],
+            vec![
+                "run",
+                "--state-bootstrap",
+                &pin,
+                "--state-bootstrap",
+                "list",
+            ],
+            vec!["run", "--stateless", "--state-bootstrap", &pin],
+            vec!["run", "--archive", "--state-bootstrap", &pin],
+            vec![
+                "run",
+                "--shadow-bootstrap",
+                "auto",
+                "--state-bootstrap",
+                &pin,
+            ],
+            vec!["replay", "--state-bootstrap", &pin, "--export", "/unused"],
+        ] {
+            assert!(parse(&args(&flags)).is_err(), "{flags:?}");
+        }
+    }
+    #[test]
     fn parses_global_and_replay_options_in_any_order() {
         let a = parse(&args(&[
             "--log-level=debug",
@@ -1525,6 +1742,7 @@ mod tests {
                 resume: false,
                 checkpoint_every: 10_000,
                 commit_every: 1_000,
+                compact_every: None,
                 store: false,
                 pow_dag: DagMode::Light,
             })

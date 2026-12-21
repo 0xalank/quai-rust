@@ -541,7 +541,18 @@ impl Verifier {
         records: [Option<Arc<crate::history::Record>>; 3],
         state: Option<&mut crate::block::ParentState<'_, P>>,
     ) -> Result<crate::block::Validated, crate::block::Failure> {
-        let checked = crate::block::check(self, parent, records)?;
+        self.validate_block_with_bodies(parent, records, state, Default::default())
+    }
+    /// As validate_block, with independent body checks computed ahead of the
+    /// chain cursor. Missing or mismatched records take the normal path.
+    pub fn validate_block_with_bodies<P: quai_execution::historical::History>(
+        &mut self,
+        parent: &crate::block::Parent<'_>,
+        records: [Option<Arc<crate::history::Record>>; 3],
+        state: Option<&mut crate::block::ParentState<'_, P>>,
+        bodies: crate::block::BodyMemo,
+    ) -> Result<crate::block::Validated, crate::block::Failure> {
+        let checked = crate::block::check_with_bodies(self, parent, records, bodies)?;
         let executed = match state {
             Some(state) => Some(crate::block::execute(self, parent, state, &checked)?),
             None => None,

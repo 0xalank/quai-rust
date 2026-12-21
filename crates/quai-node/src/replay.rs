@@ -38,6 +38,8 @@ pub struct Options {
     pub checkpoint_every: u64,
     /// Zone heights between state commits (`--state`).
     pub commit_every: u64,
+    /// Background copy interval. None preserves traditional offline replay.
+    pub compact_every: Option<u64>,
     /// Keep the accepted blocks in the block store (`--store`).
     pub store: bool,
     /// Where the proof-of-work kernel takes its dataset items (`--pow-dag`).
@@ -55,6 +57,7 @@ impl Options {
             resume: false,
             checkpoint_every: 10_000,
             commit_every: 1_000,
+            compact_every: None,
             store: false,
             pow_dag: DagMode::Light,
         }
@@ -172,6 +175,9 @@ pub fn run_until(
         None => None,
     };
     let mut processor = Processor::open(spec, settings, caches, started)?;
+    if let Some(every) = opts.compact_every {
+        processor.set_compaction_interval(every)?;
+    }
     if let Some(stop) = stop {
         processor.set_stop_flag(stop);
     }

@@ -15,7 +15,7 @@ use quai_consensus::{
 use quai_primitives::{
     receipt::Receipt,
     transaction::{Address, Transaction},
-    Hash, Header,
+    Hash,
 };
 use quai_rpc::view::{BlockData, ReceiptData, UncleKind, U256};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -114,6 +114,7 @@ struct HeaderIndex {
     by_hash: HashMap<Hash, StoredHeader>,
     by_hash_order: VecDeque<Hash>,
     tx_index: HashMap<Hash, (Hash, u64, u64)>,
+    fetched: HashMap<Hash, Vec<Hash>>,
     max_headers: usize,
 }
 
@@ -129,6 +130,7 @@ pub struct LightHeaderStore {
     chain: Arc<Chain>,
     db: Option<Database>,
     index: RwLock<HeaderIndex>,
+    anchor_parent: RwLock<Option<Record>>,
     cache: Mutex<PartialStateCache>,
     head_events: broadcast::Sender<Hash>,
     chain_events: broadcast::Sender<Hash>,
@@ -173,6 +175,7 @@ impl LightHeaderStore {
         let store = Arc::new(Self {
             chain: chain.clone(),
             db,
+            anchor_parent: RwLock::new(None),
             index: RwLock::new(HeaderIndex {
                 head_number: 0,
                 head_hash: chain.genesis_hash(),
@@ -182,6 +185,7 @@ impl LightHeaderStore {
                 by_hash: HashMap::new(),
                 by_hash_order: VecDeque::new(),
                 tx_index: HashMap::new(),
+                fetched: HashMap::new(),
                 max_headers,
             }),
             cache: Mutex::new(PartialStateCache {
@@ -222,27 +226,42 @@ impl LightHeaderStore {
             let num = k.value();
             let hash_bytes = v.value();
             if hash_bytes.len() != 32 {
-                continue;
+                return Err("invalid light canonical hash".into());
             }
             let mut hash = [0u8; 32];
             hash.copy_from_slice(hash_bytes);
-            if let Ok(Some(blob)) = headers.get(hash.as_slice()) {
-                let raw_blob = blob.value();
-                if raw_blob.len() > 33 {
-                    let order = raw_blob[0];
-                    let mut ent = [0u8; 32];
-                    ent.copy_from_slice(&raw_blob[1..33]);
-                    entries.push((num, hash, raw_blob[33..].to_vec(), order, ent));
-                }
+            let blob = headers
+                .get(hash.as_slice())
+                .map_err(|e| e.to_string())?
+                .ok_or("missing light canonical header")?;
+            let raw_blob = blob.value();
+            if raw_blob.len() <= 33 || raw_blob[0] > 2 {
+                return Err("invalid stored light header".into());
             }
+            let mut ent = [0u8; 32];
+            ent.copy_from_slice(&raw_blob[1..33]);
+            entries.push((num, hash, raw_blob[33..].to_vec(), raw_blob[0], ent));
         }
         drop(headers);
         drop(canon);
         drop(rd);
 
         entries.sort_by_key(|e| e.0);
-        for (_num, _hash, raw, order, ent) in entries {
-            let _ = self.insert_verified_raw(&raw, order, ent, false);
+        for (num, hash, raw, order, ent) in entries {
+            let (block, record) = self.decode_block_data(&raw, order)?;
+            if num > 0 {
+                record.verify_binding().map_err(|e| e.to_string())?;
+                let (prev, id) = self.head();
+                if prev > 0
+                    && (prev.checked_add(1) != Some(num) || record.parent(2).ok() != Some(id))
+                {
+                    return Err("disconnected light header cache".into());
+                }
+            }
+            if block.hash != hash || block.number != num {
+                return Err("light canonical header index mismatch".into());
+            }
+            self.insert_verified_raw(&raw, order, ent, false)?;
         }
         Ok(())
     }
@@ -278,11 +297,27 @@ impl LightHeaderStore {
             .number(2)
             .map_err(|e| format!("header number: {e}"))?;
         let uncles = object.uncle_headers(PINNED_SCHEDULE).unwrap_or_default();
+        // Header responses omit bodies. If a peer does supply transactions,
+        // verify them before deriving transaction positions from that body.
+        if !object.transactions().is_empty() {
+            let root = object.transaction_root()?;
+            if object
+                .header()
+                .wire()
+                .tx_hash
+                .as_ref()
+                .map(|h| h.value.as_slice())
+                != Some(root.as_slice())
+            {
+                return Err("light body transaction root mismatch".into());
+            }
+        }
         let tx_hashes = object
             .transactions()
             .iter()
-            .filter_map(|t| t.id(None).ok())
-            .collect();
+            .map(|t| t.id(None))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         let etx_hashes = object
             .outbound_etxs()
             .iter()
@@ -317,6 +352,7 @@ impl LightHeaderStore {
         let number = block.number;
 
         let mut became_head = false;
+        let mut changed = Vec::new();
         let mut evicted_nums = Vec::new();
         let mut evicted_hashes = Vec::new();
 
@@ -333,11 +369,7 @@ impl LightHeaderStore {
             }
             idx.by_hash.insert(hash, stored);
 
-            for (i, txh) in block.tx_hashes.iter().enumerate() {
-                idx.tx_index.insert(*txh, (hash, number, i as u64));
-            }
-
-            // PoEM head selection: adopt as canonical head if total entropy exceeds
+            // Header head selection: adopt as canonical head if total entropy exceeds
             // current head (or ties at a greater height / initial genesis).
             let cur_e = crypto_bigint::U256::from_be_bytes(idx.head_entropy);
             let new_e = crypto_bigint::U256::from_be_bytes(total_entropy);
@@ -363,18 +395,38 @@ impl LightHeaderStore {
                     if idx.canonical.get(&parent_num) == Some(&parent_hash) {
                         break;
                     }
-                    if !idx.by_hash.contains_key(&parent_hash) {
+                    if idx.by_hash.get(&parent_hash).map(|h| h.block.number) != Some(parent_num) {
                         break;
                     }
                     chain_walk.push((parent_num, parent_hash));
                     cur_hash = parent_hash;
-                    if chain_walk.len() > 256 {
-                        break;
-                    }
                 }
-                for (n, h) in chain_walk.into_iter().rev() {
+                if number < idx.head_number {
+                    idx.canonical_order.retain(|n| *n <= number);
+                    idx.canonical.retain(|n, _| {
+                        if *n <= number {
+                            return true;
+                        }
+                        evicted_nums.push(*n);
+                        false
+                    });
+                }
+                changed = chain_walk;
+                for &(n, h) in changed.iter().rev() {
                     if idx.canonical.insert(n, h).is_none() {
                         idx.canonical_order.push_back(n);
+                    }
+                    let HeaderIndex {
+                        by_hash,
+                        tx_index,
+                        fetched,
+                        ..
+                    } = &mut *idx;
+                    if let Some(entry) = by_hash.get(&h) {
+                        let ids = fetched.get(&h).unwrap_or(&entry.block.tx_hashes);
+                        for (i, txh) in ids.iter().enumerate() {
+                            tx_index.insert(*txh, (h, n, i as u64));
+                        }
                     }
                 }
                 idx.head_number = number;
@@ -399,29 +451,37 @@ impl LightHeaderStore {
             let max_by_hash = idx.max_headers.saturating_mul(2);
             while idx.by_hash_order.len() > max_by_hash {
                 if let Some(old_h) = idx.by_hash_order.pop_front() {
-                    if old_h == self.chain.genesis_hash() || old_h == idx.head_hash {
+                    if idx
+                        .by_hash
+                        .get(&old_h)
+                        .is_some_and(|entry| idx.canonical.get(&entry.block.number) == Some(&old_h))
+                    {
+                        idx.by_hash_order.push_back(old_h);
                         continue;
                     }
                     if let Some(removed) = idx.by_hash.remove(&old_h) {
-                        for txh in &removed.block.tx_hashes {
-                            idx.tx_index.remove(txh);
+                        let fetched = idx.fetched.remove(&old_h).unwrap_or_default();
+                        for txh in removed.block.tx_hashes.iter().chain(&fetched) {
+                            if idx.tx_index.get(txh).is_some_and(|pos| pos.0 == old_h) {
+                                idx.tx_index.remove(txh);
+                            }
                         }
                     }
                     evicted_hashes.push(old_h);
                 }
             }
-        }
 
-        if persist {
-            self.persist_header(
-                number,
-                hash,
-                order,
-                total_entropy,
-                raw,
-                &evicted_nums,
-                &evicted_hashes,
-            )?;
+            if persist {
+                self.persist_header(
+                    &changed,
+                    hash,
+                    order,
+                    total_entropy,
+                    raw,
+                    &evicted_nums,
+                    &evicted_hashes,
+                )?;
+            }
         }
 
         let _ = self.chain_events.send(hash);
@@ -434,7 +494,7 @@ impl LightHeaderStore {
     #[allow(clippy::too_many_arguments)]
     fn persist_header(
         &self,
-        number: u64,
+        changed: &[(u64, Hash)],
         hash: Hash,
         order: u8,
         total_entropy: U256,
@@ -459,13 +519,19 @@ impl LightHeaderStore {
             let mut headers = tx
                 .open_table(HEADER_TABLE)
                 .map_err(|e| format!("light headers table: {e}"))?;
-            let _ = canon.insert(number, hash.as_slice());
-            let _ = headers.insert(hash.as_slice(), blob.as_slice());
+            for (height, id) in changed {
+                canon
+                    .insert(*height, id.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
+            headers
+                .insert(hash.as_slice(), blob.as_slice())
+                .map_err(|e| e.to_string())?;
             for n in evicted_nums {
-                let _ = canon.remove(*n);
+                canon.remove(*n).map_err(|e| e.to_string())?;
             }
             for h in evicted_hashes {
-                let _ = headers.remove(h.as_slice());
+                headers.remove(h.as_slice()).map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| format!("light db commit: {e}"))
@@ -499,7 +565,24 @@ impl LightHeaderStore {
 
     pub fn tx_position(&self, tx_hash: &Hash) -> Option<(Hash, u64, u64)> {
         let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
-        idx.tx_index.get(tx_hash).copied()
+        let pos = *idx.tx_index.get(tx_hash)?;
+        (idx.canonical.get(&pos.1) == Some(&pos.0)).then_some(pos)
+    }
+
+    // A pin commits to its parent's hash. The extra record supplies the
+    // grandparent timestamp for the first difficulty adjustment. It is
+    // never exposed as a validated or canonical block.
+    pub(super) fn seed_anchor_context(&self, raw: &[u8], expected: Hash) -> Result<(), String> {
+        let record = Record::decode(raw).map_err(|e| e.to_string())?;
+        record.verify_binding().map_err(|e| e.to_string())?;
+        if record.id() != expected {
+            return Err("anchor parent hash mismatch".into());
+        }
+        *self
+            .anchor_parent
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(record);
+        Ok(())
     }
 
     /// Build a small consensus `History` containing `anchor` and its recent
@@ -511,6 +594,10 @@ impl LightHeaderStore {
         let mut cur = *anchor;
         for _ in 0..depth.max(1) {
             let Some(st) = idx.by_hash.get(&cur) else {
+                let context = self.anchor_parent.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(parent) = context.as_ref().filter(|p| p.id() == cur) {
+                    let _ = h.insert(parent.clone());
+                }
                 break;
             };
             let _ = h.insert(st.record.clone());
@@ -522,52 +609,47 @@ impl LightHeaderStore {
         h
     }
 
-    /// Compute PoEM total entropy of a candidate header extending `parent`.
+    /// Header-only score. The order uses this header's committed fields.
+    /// Never substitute a peer's claimed cumulative work for our local sum.
+    /// Full block workshare accounting still requires the full processor.
     pub fn compute_next_entropy(
         &self,
-        parent: &StoredHeader,
-        header: &Header,
+        parent: Option<&StoredHeader>,
+        record: &Record,
         pow_hash: Hash,
-    ) -> (u8, U256) {
-        let diff = share_rules::uint(header.wire().difficulty.as_deref().unwrap_or_default())
-            .unwrap_or(crypto_bigint::U256::ONE)
-            .max(crypto_bigint::U256::ONE);
-        let b = parent.block.object.header().wire();
-        let arr = |v: &[Vec<u8>]| -> [crypto_bigint::U256; 3] {
-            [
-                v.first()
-                    .and_then(|x| share_rules::uint(x).ok())
-                    .unwrap_or(crypto_bigint::U256::ZERO),
-                v.get(1)
-                    .and_then(|x| share_rules::uint(x).ok())
-                    .unwrap_or(crypto_bigint::U256::ZERO),
-                v.get(2)
-                    .and_then(|x| share_rules::uint(x).ok())
-                    .unwrap_or(crypto_bigint::U256::ZERO),
-            ]
+    ) -> Result<(u8, U256), String> {
+        let b = record.object().header().wire();
+        let arr = |v: &[Vec<u8>]| -> Result<[crypto_bigint::U256; 3], String> {
+            v.iter()
+                .map(|x| share_rules::uint(x).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .map_err(|_| "light header entropy width".to_string())
         };
-        let input = rules::EntropyInput {
+        let ent = rules::entropy(&rules::EntropyInput {
             hash: pow_hash,
-            difficulty: diff,
-            expansion: b.expansion_number.unwrap_or(0) as u8,
-            parent_entropy: arr(&b.parent_entropy),
-            parent_delta: arr(&b.parent_delta_entropy),
-            parent_uncled_delta: arr(&b.parent_uncled_delta_entropy),
-            uncled_entropy: share_rules::uint(b.uncled_entropy.as_deref().unwrap_or_default())
-                .unwrap_or(crypto_bigint::U256::ZERO),
+            difficulty: record.difficulty().map_err(|e| e.to_string())?,
+            expansion: b
+                .expansion_number
+                .ok_or("missing expansion number")?
+                .try_into()
+                .map_err(|_| "invalid expansion number")?,
+            parent_entropy: arr(&b.parent_entropy)?,
+            parent_delta: arr(&b.parent_delta_entropy)?,
+            parent_uncled_delta: arr(&b.parent_uncled_delta_entropy)?,
+            uncled_entropy: share_rules::uint(
+                b.uncled_entropy
+                    .as_deref()
+                    .ok_or("missing uncled entropy")?,
+            )
+            .map_err(|e| e.to_string())?,
             postfork_share_count: None,
             node_context: 2,
-        };
-        if let Ok(ent) = rules::entropy(&input) {
-            let prev = crypto_bigint::U256::from_be_bytes(parent.total_entropy);
-            let total = prev.saturating_add(&ent.intrinsic);
-            return (ent.order, total.to_be_bytes());
-        }
-        let prev = crypto_bigint::U256::from_be_bytes(parent.total_entropy);
-        (
-            2,
-            prev.saturating_add(&crypto_bigint::U256::ONE).to_be_bytes(),
-        )
+        })
+        .map_err(|e| format!("header entropy: {e}"))?;
+        let prev =
+            crypto_bigint::U256::from_be_bytes(parent.map_or([0u8; 32], |p| p.total_entropy));
+        Ok((ent.order, prev.saturating_add(&ent.intrinsic).to_be_bytes()))
     }
 
     // --- Verified Partial State Cache Accessors ---
@@ -633,8 +715,11 @@ impl LightHeaderStore {
             let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
             if let Some(st) = idx.by_hash.get(&block_hash) {
                 let num = st.block.number;
-                for (i, txh) in payload.tx_hashes.iter().enumerate() {
-                    idx.tx_index.insert(*txh, (block_hash, num, i as u64));
+                idx.fetched.insert(block_hash, payload.tx_hashes.clone());
+                if idx.canonical.get(&num) == Some(&block_hash) {
+                    for (i, txh) in payload.tx_hashes.iter().enumerate() {
+                        idx.tx_index.insert(*txh, (block_hash, num, i as u64));
+                    }
                 }
             }
         }

@@ -33,6 +33,7 @@
 //! number in an answer costs -40 (go-quai: +10, then the answer is dropped);
 //! the request rate limit works (go-quai's `ProcRequestRate` never trips).
 pub mod address;
+pub mod checkpoints;
 pub mod gossip;
 pub mod peers;
 pub mod serve;
@@ -538,6 +539,9 @@ enum Command {
     Subscribe(String, Reply<()>),
     ClosestPeers(Vec<u8>, Reply<()>),
     Providers(Vec<u8>, Reply<()>),
+    CheckpointProviders(Reply<()>),
+    #[cfg(test)]
+    ReachableLoopback(Multiaddr, Reply<()>),
     Publish(String, Vec<u8>, Reply<()>),
     Ban(PeerId, String),
     Stats(oneshot::Sender<Stats>),
@@ -898,6 +902,15 @@ impl PublicNode {
         } else {
             None
         };
+        let offers = if config.serve {
+            Some(
+                control
+                    .accept(StreamProtocol::new(checkpoints::PROTOCOL))
+                    .map_err(err)?,
+            )
+        } else {
+            None
+        };
         let shared = Arc::new(Shared {
             store: RwLock::new(Arc::new(serve::NotFound)),
             connected: RwLock::new(BTreeSet::new()),
@@ -973,7 +986,7 @@ impl PublicNode {
             gossip_seen: HashMap::new(),
             gossip_seen_order: VecDeque::new(),
         };
-        let driver = tokio::spawn(driver.run(commands, done_rx, internal_rx, incoming));
+        let driver = tokio::spawn(driver.run(commands, done_rx, internal_rx, incoming, offers));
         Ok(Self {
             id,
             policy: config.policy,
@@ -1214,11 +1227,7 @@ impl PublicNode {
         Ok(None)
     }
     /// Fetch a single verified trie node or contract bytecode blob by Keccak-256 hash.
-    pub async fn get_trie_node(
-        &self,
-        location: &[u8],
-        hash: Hash,
-    ) -> io::Result<Option<Vec<u8>>> {
+    pub async fn get_trie_node(&self, location: &[u8], hash: Hash) -> io::Result<Option<Vec<u8>>> {
         match self
             .request(location, Query::Hash(hash), Want::TrieNode)
             .await?
@@ -1556,6 +1565,79 @@ struct GenesisResult {
     result: Result<(), String>,
 }
 
+/// An inbound stream can be reset while several peers negotiate at once.
+/// Retry that transport interruption once on a fresh stream, on the same
+/// connection budget. A decoded reply is always final, including a bad one.
+async fn genesis_reply(
+    control: &mut libp2p_stream::Control,
+    shared: &Shared,
+    peer: PeerId,
+    mut permit: tokio::sync::OwnedSemaphorePermit,
+    slice: Vec<u8>,
+) -> io::Result<QuaiResponseMessage> {
+    let request = QuaiRequestMessage {
+        id: 1,
+        location: Some(ProtoLocation { value: slice }),
+        data: Some(rq::Data::Number(vec![])),
+        request: Some(rq::Request::BlockHash(ProtoHash::default())),
+    };
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    let mut retried = false;
+    loop {
+        let inner = tokio::time::timeout_at(
+            deadline,
+            control.open_stream(peer, StreamProtocol::new(STREAM_PROTOCOL)),
+        )
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+        let mut stream = WireStream::new(inner, permit);
+        let mut book = RequestBook::new(1).map_err(bad)?;
+        let query = exchange(&mut stream, &mut book, request.clone());
+        let response = if retried {
+            tokio::time::timeout_at(deadline, query)
+                .await
+                .map_err(err)?
+        } else {
+            query.await
+        };
+        match response {
+            Ok(reply) => {
+                let _ = stream.close().await;
+                return Ok(reply);
+            }
+            Err(e)
+                if !retried
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::WriteZero
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+            {
+                // Release the failed stream, keep the existing permit. Jitter
+                // avoids repeating a burst on the remote protocol handler.
+                use rand_core::RngCore;
+                permit = stream.into_permit();
+                let mut jitter = [0u8];
+                let _ = rand_core::OsRng.try_fill_bytes(&mut jitter);
+                let delay = Duration::from_millis(40 + u64::from(jitter[0] % 80));
+                if tokio::time::Instant::now() + delay >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(delay).await;
+                if !read(&shared.connected).contains(&peer) {
+                    return Err(e);
+                }
+                retried = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn next_incoming(
     incoming: &mut Option<libp2p_stream::IncomingStreams>,
 ) -> Option<(PeerId, libp2p::Stream)> {
@@ -1613,6 +1695,7 @@ impl Driver {
         mut done: mpsc::Receiver<Done>,
         mut internal: mpsc::Receiver<GenesisResult>,
         mut incoming: Option<libp2p_stream::IncomingStreams>,
+        mut offers: Option<libp2p_stream::IncomingStreams>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -1623,14 +1706,18 @@ impl Driver {
                 },
                 Some(d) = done.recv() => self.on_verdict(d),
                 Some(c) = internal.recv() => self.on_checked(c),
-                Some((peer, stream)) = next_incoming(&mut incoming) => self.on_stream(peer, stream),
+                Some((peer, stream)) = next_incoming(&mut incoming) => self.on_stream(peer, stream, false),
+                Some((peer, stream)) = next_incoming(&mut offers) => self.on_stream(peer, stream, true),
                 _ = tick.tick() => self.on_tick(),
                 event = self.swarm.select_next_some() => self.on_swarm(event),
             }
         }
     }
 
-    fn on_stream(&mut self, peer: PeerId, stream: libp2p::Stream) {
+    fn on_stream(&mut self, peer: PeerId, stream: libp2p::Stream, offer: bool) {
+        if offer && !self.in_slot(&peer) {
+            return;
+        }
         if lock(&self.shared.book).is_banned(&peer, Instant::now()) {
             return;
         }
@@ -1669,9 +1756,17 @@ impl Driver {
         let store = read(&self.shared.store).clone();
         let book = self.shared.book.clone();
         let served = self.shared.served.clone();
+        let genesis = self.config.genesis;
+        let slice = self.config.slice;
         tokio::spawn(async move {
             let _guard = guard;
-            serve::serve_stream(stream, peer, store, book, served).await;
+            if offer {
+                if lock(&book).inbound_request(peer, Instant::now()) {
+                    let _ = checkpoints::serve(stream, store, genesis, slice).await;
+                }
+            } else {
+                serve::serve_stream(stream, peer, store, book, served).await;
+            }
         });
     }
 
@@ -1763,6 +1858,37 @@ impl Driver {
                     .kad
                     .get_providers(kad::RecordKey::new(&key));
                 self.queries.insert(query, ("providers", key));
+                let _ = reply.send(Ok(()));
+            }
+            Command::CheckpointProviders(reply) => {
+                let now = Instant::now();
+                let label = checkpoints::PROTOCOL;
+                let recent = self
+                    .last_find
+                    .get(label)
+                    .is_some_and(|t| now.duration_since(*t) < FIND_INTERVAL);
+                if !recent && self.slots_used() < self.config.max_peers {
+                    let key = checkpoints::provider_key(self.config.genesis, self.config.slice);
+                    let query = self.swarm.behaviour_mut().kad.get_providers(key);
+                    self.provider_queries.insert(query, label.into());
+                    self.last_find.insert(label.into(), now);
+                    self.stats.provider_walks += 1;
+                }
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(test)]
+            Command::ReachableLoopback(addr, reply) => {
+                // Model the existing AutoNAT "public" event on a private DHT.
+                assert!(matches!(self.config.policy, DialPolicy::Loopback));
+                assert!(self.config.policy.allows(&addr));
+                self.nat = format!("public {addr}");
+                self.swarm.add_external_address(addr);
+                if self.config.kad_server_when_reachable {
+                    self.swarm
+                        .behaviour_mut()
+                        .kad
+                        .set_mode(Some(kad::Mode::Server));
+                }
                 let _ = reply.send(Ok(()));
             }
             Command::Publish(topic, data, reply) => {
@@ -1923,7 +2049,13 @@ impl Driver {
             .providing
             .iter()
             .filter(|(_, p)| matches!(p, Provide::Done))
-            .map(|(t, _)| gossip_label(t))
+            .map(|(t, _)| {
+                if t == checkpoints::PROTOCOL {
+                    "zone/state-checkpoints".into()
+                } else {
+                    gossip_label(t)
+                }
+            })
             .collect();
         s.bans = lock(&self.shared.book)
             .bans()
@@ -2153,33 +2285,15 @@ impl Driver {
     fn start_check(&mut self, peer: PeerId, permit: tokio::sync::OwnedSemaphorePermit) {
         self.checking.insert(peer);
         let mut control = self.control.clone();
+        let shared = self.shared.clone();
         let internal = self.internal.clone();
         let genesis = self.config.genesis;
         let slice = self.config.slice.to_vec();
         tokio::spawn(async move {
             let result = async {
-                let inner = tokio::time::timeout(
-                    IO_TIMEOUT,
-                    control.open_stream(peer, StreamProtocol::new(STREAM_PROTOCOL)),
-                )
-                .await
-                .map_err(|e| format!("genesis check: {e}"))?
-                .map_err(|e| format!("genesis check: {e}"))?;
-                let mut stream = WireStream::new(inner, permit);
-                let mut book = RequestBook::new(1).map_err(|e| e.to_string())?;
-                let reply = exchange(
-                    &mut stream,
-                    &mut book,
-                    QuaiRequestMessage {
-                        id: 1,
-                        location: Some(ProtoLocation { value: slice }),
-                        data: Some(rq::Data::Number(vec![])),
-                        request: Some(rq::Request::BlockHash(ProtoHash::default())),
-                    },
-                )
-                .await
-                .map_err(|e| format!("genesis check: {e}"))?;
-                let _ = stream.close().await;
+                let reply = genesis_reply(&mut control, &shared, peer, permit, slice)
+                    .await
+                    .map_err(|e| format!("genesis check: {e}"))?;
                 match reply.response {
                     Some(rs::Response::BlockHash(h)) if h.value == genesis => Ok(()),
                     Some(rs::Response::BlockHash(h)) if h.value.iter().all(|b| *b == 0) => {
@@ -2318,19 +2432,24 @@ impl Driver {
         }
         let now = Instant::now();
         let reachable = self.nat.starts_with("public") || !self.reservations.is_empty();
+        // Share only the capability, under the same publication/reachability
+        // policy as gossip topics. Do not subscribe to an extra gossip topic.
+        let label = checkpoints::PROTOCOL;
+        let available = self.config.serve
+            && self.config.genesis_check
+            && read(&self.shared.store).has_checkpoint();
+        if available && reachable {
+            let key = checkpoints::provider_key(self.config.genesis, self.config.slice);
+            self.announce_provider(label, &key, now);
+        } else if self.providing.remove(label).is_some() {
+            let key = checkpoints::provider_key(self.config.genesis, self.config.slice);
+            self.swarm.behaviour_mut().kad.stop_providing(&key);
+        }
         let topics: Vec<String> = self.topics.iter().cloned().collect();
         for topic in topics {
             let key = kad::RecordKey::new(&topic_provider_key(&topic));
-            let due = match self.providing.get(&topic) {
-                None => true,
-                Some(Provide::RetryAt(t)) => *t <= now,
-                Some(_) => false,
-            };
-            if reachable && due {
-                if let Ok(query) = self.swarm.behaviour_mut().kad.start_providing(key.clone()) {
-                    self.providing.insert(topic.clone(), Provide::Pending);
-                    self.provider_queries.insert(query, topic.clone());
-                }
+            if reachable {
+                self.announce_provider(&topic, &key, now);
             }
             let hash = gossipsub::TopicHash::from_raw(topic.clone());
             let peers = self
@@ -2349,6 +2468,20 @@ impl Driver {
                 self.provider_queries.insert(query, topic.clone());
                 self.last_find.insert(topic, now);
                 self.stats.provider_walks += 1;
+            }
+        }
+    }
+
+    fn announce_provider(&mut self, topic: &str, key: &kad::RecordKey, now: Instant) {
+        let due = match self.providing.get(topic) {
+            None => true,
+            Some(Provide::RetryAt(t)) => *t <= now,
+            Some(_) => false,
+        };
+        if due {
+            if let Ok(query) = self.swarm.behaviour_mut().kad.start_providing(key.clone()) {
+                self.providing.insert(topic.to_owned(), Provide::Pending);
+                self.provider_queries.insert(query, topic.to_owned());
             }
         }
     }
@@ -2535,11 +2668,10 @@ impl Driver {
                 // gossipsub handler disabled itself after MAX_SUBSTREAM_ATTEMPTS.
                 // Disconnect immediately and redial its direct address so NATed
                 // nodes do not silently stall behind a dead gossip connection.
-                let redial = self.peers.get(&peer_id).and_then(|info| {
-                    info.dialed
-                        .clone()
-                        .or_else(|| info.listen.first().cloned())
-                });
+                let redial = self
+                    .peers
+                    .get(&peer_id)
+                    .and_then(|info| info.dialed.clone().or_else(|| info.listen.first().cloned()));
                 let _ = self.swarm.disconnect_peer_id(peer_id);
                 if let Some(addr) = redial {
                     if !lock(&self.shared.book).is_banned(&peer_id, Instant::now())

@@ -47,6 +47,7 @@ pub struct StateReplay {
     pub state: State,
     pub past: PastDb,
     pub store: StateStore,
+    pub(crate) serving: Option<crate::peer_state::StateService>,
     confirmed: HashMap<Hash, Arc<Vec<Transaction>>>,
     log: VecDeque<Hash>,
     pub executed: u64,
@@ -231,6 +232,7 @@ impl StateReplay {
             log: VecDeque::new(),
             executed: 0,
             committed_height: 0,
+            serving: None,
         };
         s.confirmed.insert(genesis, Arc::new(vec![]));
         Ok(s)
@@ -265,13 +267,36 @@ impl StateReplay {
     }
     /// Persist the overlay as the version of `block` and restart the overlay.
     pub fn commit_state(&mut self, height: u64, block: Hash) -> io::Result<()> {
+        self.commit_recording(height, block, &mut |_| {})
+    }
+    pub(crate) fn commit_recording(
+        &mut self,
+        height: u64,
+        block: Hash,
+        storage_changed: &mut dyn FnMut(Hash),
+    ) -> io::Result<()> {
         if height == self.committed_height {
             return Ok(());
         }
-        self.store.commit(height, block, &self.base, &self.state)?;
+        self.store
+            .commit_recording(height, block, &self.base, &self.state, storage_changed)?;
         self.past.flush()?;
         self.committed_height = height;
         self.rebase()
+    }
+    /// Reopen the replacement's first new commit and persist the matching
+    /// history before touching the live writer or its pending overlays.
+    pub(crate) fn adopt_compacted(
+        &mut self,
+        replacement: StateStore,
+        height: u64,
+    ) -> io::Result<()> {
+        let base = replacement.restore()?;
+        self.past.flush()?;
+        self.store = replacement;
+        self.committed_height = height;
+        self.install_base(base);
+        Ok(())
     }
     /// The last committed version and its commitment.
     pub fn version_point(&self) -> Version {
@@ -288,10 +313,15 @@ impl StateReplay {
     }
     /// Reload the lazy state from the last committed version.
     pub fn rebase(&mut self) -> io::Result<()> {
-        let base = self.store.restore()?;
+        self.install_base(self.store.restore()?);
+        Ok(())
+    }
+    fn install_base(&mut self, base: State) {
         self.state = base.clone();
         self.base = base;
-        Ok(())
+        if let Some(service) = &self.serving {
+            service.refresh(&self.store);
+        }
     }
     pub fn commitment(&self) -> &Commitment {
         &self.store.commitment
@@ -301,6 +331,8 @@ impl StateReplay {
         let c = &self.store.commitment;
         let in_log: std::collections::HashSet<&Hash> = self.log.iter().collect();
         StateSection {
+            file_height: (self.store.file_height != self.committed_height)
+                .then_some(self.store.file_height),
             version: self.store.version,
             evm: c.roots.evm,
             etx: c.roots.etx,

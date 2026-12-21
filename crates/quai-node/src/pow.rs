@@ -1,7 +1,8 @@
-//! Parallel proof-of-work pass (ROADMAP Phase 1 step 7). Workers recompute the
+//! Parallel record, body and proof-of-work pass. Workers recompute the
 //! block proof and the inclusion work of every workshare with their own
 //! verifiers. The ordered checker imports the successful results through the
 //! verifier memo handoff, so it never trusts a value it could not recompute.
+use crate::{processor::Slot, qex::Height};
 use quai_consensus::{
     pow::{Algorithm, SharedCaches},
     share_rules,
@@ -29,11 +30,19 @@ pub struct Done {
     pub shares: usize,
 }
 pub struct Pool {
-    jobs: Option<Sender<Job>>,
+    jobs: Option<Sender<Request>>,
     done: Receiver<Done>,
     ready: BTreeMap<u64, Done>,
     workers: Vec<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+}
+// One receiver per position in the bounded replay window. A later result
+// cannot be applied to an earlier height, even when decoding fails or a
+// worker dies. The single-header API uses its existing sequence queue.
+pub(crate) type Prepared = (Box<Slot>, Option<Done>);
+enum Request {
+    Header(Box<Job>),
+    Height(u64, Box<Height>, std::sync::mpsc::SyncSender<Prepared>),
 }
 /// Compute the ProgPoW kernels of a job's block header and workshares
 /// together (`LightCache::prefetch`), so that the dataset items of their
@@ -93,7 +102,7 @@ fn work(verifier: &mut Verifier, job: Job, location: &[u8]) -> Done {
 }
 impl Pool {
     pub fn new(threads: usize, caches: Arc<SharedCaches>, location: Vec<u8>) -> Self {
-        let (job_tx, job_rx) = channel::<Job>();
+        let (job_tx, job_rx) = channel::<Request>();
         let (done_tx, done_rx) = channel::<Done>();
         let job_rx = Arc::new(Mutex::new(job_rx));
         let stop = Arc::new(AtomicBool::new(false));
@@ -117,9 +126,21 @@ impl Pool {
                             if stop.load(Ordering::Relaxed) {
                                 return;
                             }
-                            prefetch(&caches, &job);
-                            if done.send(work(&mut verifier, job, &location)).is_err() {
-                                return;
+                            match job {
+                                Request::Header(job) => {
+                                    prefetch(&caches, &job);
+                                    if done.send(work(&mut verifier, *job, &location)).is_err() {
+                                        return;
+                                    }
+                                }
+                                Request::Height(seq, height, reply) => {
+                                    let mut slot = Box::new(crate::processor::decode(*height));
+                                    let result = slot.prepare(seq).map(|job| {
+                                        prefetch(&caches, &job);
+                                        work(&mut verifier, job, &location)
+                                    });
+                                    let _ = reply.send((slot, result));
+                                }
                             }
                         }
                     })
@@ -137,8 +158,15 @@ impl Pool {
     pub fn submit(&self, job: Job) {
         // A send error means every worker has stopped; `wait` reports it.
         if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(job);
+            let _ = jobs.send(Request::Header(Box::new(job)));
         }
+    }
+    pub(crate) fn submit_height(&self, seq: u64, height: Box<Height>) -> Receiver<Prepared> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Request::Height(seq, height, reply));
+        }
+        result
     }
     /// Block until the result for `seq` is available.
     pub fn wait(&mut self, seq: u64) -> Result<Done, Error> {

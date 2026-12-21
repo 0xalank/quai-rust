@@ -666,6 +666,8 @@ fn a_catch_up_by_number_takes_the_peers_branch() {
     let mut detector = quai_node::divergence::Detector::new(None, None, log);
     let mut stats = quai_node::tip::TipStats::default();
     let stop = AtomicBool::new(false);
+    let metrics = quai_node::metrics::Metrics::new(12);
+    metrics.set_peers(Arc::new(quai_node::peers::Status::default()));
     // Another block at the start: nothing is offered.
     let mut other = a[4].clone();
     other.records[2].as_mut().unwrap().hash = [9; 32];
@@ -678,10 +680,11 @@ fn a_catch_up_by_number_takes_the_peers_branch() {
         &log,
         &mut detector,
         &mut stats,
-        None,
+        Some(&metrics),
     )
     .unwrap();
     assert_eq!((done.offered, done.accepted), (0, 0));
+    assert_eq!(metrics.peer_head(), 0);
     assert!(done.end.contains("not this node's"), "{}", done.end);
     assert_eq!(p.tip().unwrap().head(), (ha[12], 12));
     // The peers' chain: branch B from the shared block 4.
@@ -694,12 +697,13 @@ fn a_catch_up_by_number_takes_the_peers_branch() {
         &log,
         &mut detector,
         &mut stats,
-        None,
+        Some(&metrics),
     )
     .unwrap();
     // 5..=8 are known; B's 9..=16 are new, and the head moves at 15.
     assert_eq!(done.offered, 12);
     assert_eq!(done.accepted, 8);
+    assert_eq!(metrics.peer_head(), 16);
     assert_eq!(done.reorgs, 1);
     assert_eq!(done.rejected, None);
     assert_eq!(done.end, "the source ended");
@@ -1101,4 +1105,241 @@ fn a_node_fetches_every_context_from_another_rust_node() {
     rt.shutdown_timeout(Duration::from_secs(5));
     drop((view, live));
     std::fs::remove_dir_all(data).unwrap();
+}
+
+/// Run the actual command twice against a private genesis-checked peer.
+/// First list, then import at a prime/region/zone boundary. The pin comes
+/// from the independent fixture replay, never from the discovery result.
+/// After the source goes away, the new node must still handle the same
+/// eight-block reorg as a node that executed the private chain from genesis.
+#[test]
+fn peer_state_cli_import_and_reorg() {
+    use quai_network::public::{checkpoints::Status, Config, DialPolicy, Event, PublicNode};
+    use quai_node::serve::StoreServer;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let doc = doc();
+    let first = doc["first_branch"].as_u64().unwrap() as usize;
+    let (a, b) = (heights(&doc, first), heights(&doc, 1 - first));
+    let (ha, hb) = (go_hashes(&doc, first), go_hashes(&doc, 1 - first));
+    let log = Log::new(Level::Warn);
+    let source = scratch("peer-state-source");
+    let relay = scratch("peer-state-relay");
+    let dest = scratch("peer-state-target");
+    let chain = Chain::for_environment("local").unwrap();
+    let mut p = opened(&source, true, false, 5);
+    let service = p.enable_state_service().unwrap();
+    p.run(&mut Heights(a[..=5].iter().cloned().collect()), &log)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let offer = loop {
+        match service.offer(None) {
+            Status::Ready(o) => break o,
+            Status::Preparing if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            other => panic!("fixture offer {other:?} {:?}", service.last_error()),
+        }
+    };
+    assert_eq!((offer.height, offer.block), (5, ha[5]));
+    let pin = quai_primitives::encode_hex(&offer.pin);
+    p.run(&mut Heights(a[6..].iter().cloned().collect()), &log)
+        .unwrap();
+    assert_eq!(p.zone_head(), Some((ha[16], 16)));
+    let (view, live) = p.live_view().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut config = Config::read_only(DialPolicy::Loopback);
+    config.serve = true;
+    config.genesis_check = true;
+    config.genesis = chain.genesis_hash();
+    config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    let server = {
+        let _guard = rt.enter();
+        PublicNode::launch(config, libp2p::identity::Keypair::generate_ed25519()).unwrap()
+    };
+    server.serve_from(Arc::new(
+        StoreServer::new(view.share(), ha[0], chain.location()).with_trie_reader(Arc::new(service)),
+    ));
+    let addr = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Event::ListenAddr(a) = server.next().await.unwrap() {
+                    break a.with_p2p(server.id).unwrap().to_string();
+                }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    let run = |mode: &str, path: &std::path::Path, to: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quai-node"))
+            .args(["--network", "local", "--datadir"])
+            .arg(path)
+            .args([
+                "run",
+                "--no-public",
+                "--peer",
+                &addr,
+                "--max-peers",
+                "1",
+                "--no-gossip",
+                "--rpc-listen",
+                "off",
+                "--ipc-path",
+                "off",
+                "--metrics-listen",
+                "off",
+                "--no-txpool",
+                "--margin",
+                "0",
+                "--jobs",
+                "2",
+                "--compact",
+                "--to",
+                to,
+                "--state-bootstrap",
+                mode,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let result = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{mode} {stderr}");
+        eprintln!("{mode} {stderr}");
+        result.stdout
+    };
+    let list: serde_json::Value = serde_json::from_slice(&run("list", &relay, "5")).unwrap();
+    assert_eq!(list["offers"][0]["pin"], pin);
+    assert_eq!(list["offers"][0]["height"], 5);
+    assert!(std::fs::read_dir(&relay).unwrap().next().is_none());
+    run(&pin, &relay, "5");
+    // Replace the provider with the new node. Its block store starts
+    // at the pivot, and it has no complete ten-block batch anywhere.
+    let mut second = Processor::open_with_pin(
+        chain.clone(),
+        settings(&relay, true, true),
+        Some(Arc::new(SharedCaches::new(2).unwrap())),
+        Instant::now(),
+        Some(offer.pin),
+    )
+    .unwrap();
+    let forwarding = second.enable_state_service().unwrap();
+    second
+        .run(&mut Heights(a[5..=10].iter().cloned().collect()), &log)
+        .unwrap();
+    assert_eq!(second.zone_head(), Some((ha[10], 10)));
+    let (new_view, new_live) = second.live_view().unwrap();
+    assert_eq!(new_view.hash_at(4), None);
+    assert_eq!(new_view.hash_at(5), Some(ha[5]));
+    server.serve_from(Arc::new(
+        StoreServer::new(new_view.share(), ha[0], chain.location())
+            .with_trie_reader(Arc::new(forwarding)),
+    ));
+    drop((view, live, p));
+    std::fs::remove_dir_all(source).unwrap();
+    run(&pin, &dest, "8");
+    drop((server, rt, new_view, new_live, second));
+    std::fs::remove_dir_all(relay).unwrap();
+
+    let mut options = settings(&dest, true, true);
+    options.checkpoint_every = 4;
+    options.commit_every = 2;
+    let open = || {
+        Processor::open_with_pin(
+            chain.clone(),
+            options.clone(),
+            Some(Arc::new(SharedCaches::new(2).unwrap())),
+            Instant::now(),
+            Some(offer.pin),
+        )
+        .unwrap()
+    };
+    let mut joined = open();
+    assert_eq!(joined.zone_head(), Some((ha[8], 8)));
+    joined
+        .run(&mut Heights([a[8].clone()].into()), &log)
+        .unwrap();
+    joined.set_tip_keep(8);
+    joined.enable_tip().unwrap();
+    follow_both(&mut joined, &a[8..], &b, &hb, &log).unwrap();
+    assert_eq!(joined.tip().unwrap().head(), (hb[16], 16));
+    assert!(joined.finish(&log).unwrap().failure.is_none());
+    let mut resumed = open();
+    assert_eq!(resumed.peer_anchor().unwrap().pin, offer.pin);
+    assert_eq!(resumed.peer_anchor().unwrap().height, 5);
+    assert!(resumed.start() >= 8);
+    resumed
+        .run(
+            &mut Heights(b[resumed.start() as usize..].iter().cloned().collect()),
+            &log,
+        )
+        .unwrap();
+    assert_eq!(resumed.zone_head(), Some((hb[16], 16)));
+    assert!(resumed.finish(&log).unwrap().failure.is_none());
+    std::fs::remove_dir_all(dest).unwrap();
+}
+
+/// The portable checkpoint must not depend on how many provisional descendants
+/// the provider has seen or on whether it was following gossip at the time.
+#[test]
+fn peer_state_tip_publishes_only_the_final_base() {
+    let d = doc();
+    let first = d["first_branch"].as_u64().unwrap() as usize;
+    let a = heights(&d, first);
+    let ha = go_hashes(&d, first);
+    let log = Log::new(Level::Warn);
+    let replay = scratch("peer-state-replay");
+    let tip = scratch("peer-state-tip");
+    let chain = Chain::for_environment("local").unwrap();
+    let cache = Arc::new(SharedCaches::new(2).unwrap());
+    for (dir, follow) in [(&replay, false), (&tip, true)] {
+        let mut cfg = settings(dir, true, false);
+        cfg.checkpoint_every = 8;
+        cfg.commit_every = 2;
+        let mut p = Processor::open(
+            chain.clone(),
+            cfg,
+            Some(cache.clone()),
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        if follow {
+            p.run(&mut Genesis(Some(a[0].clone())), &log).unwrap();
+            p.set_tip_keep(8);
+            p.enable_tip().unwrap();
+            for h in &a[1..] {
+                assert!(matches!(
+                    p.offer(h.clone(), &log).unwrap(),
+                    Offer::Accepted { .. }
+                ));
+            }
+            assert_eq!(p.tip().unwrap().base(), (ha[8], 8));
+        } else {
+            p.run(&mut Heights(a[..=8].iter().cloned().collect()), &log)
+                .unwrap();
+        }
+        assert!(p.finish(&log).unwrap().failure.is_none());
+    }
+    let direct = quai_node::peer_state::local_pin(&chain, &replay).unwrap();
+    let from_tip = quai_node::peer_state::local_pin(&chain, &tip).unwrap();
+    assert_eq!((direct.height, direct.block), (8, ha[8]));
+    assert_eq!(direct, from_tip);
+    std::fs::remove_dir_all(replay).unwrap();
+    std::fs::remove_dir_all(tip).unwrap();
 }

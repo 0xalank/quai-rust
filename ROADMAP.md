@@ -539,6 +539,11 @@ divergence from Go.
        without blocking new announcements and let tip fork choice cover
        the original bulk-sync margin.
 
+6. [x] Serve and install a pinned execution checkpoint through ordinary
+       peer connections. Verify retained history, trie data, raw Qi outputs
+       and pending schedules. Preserve the trust origin across restarts and
+       close the handoff gap through fork choice even on a silent connection.
+
 ## Phase 3: product
 
 Gate: Quais.js and Pelagus work against the Rust node.
@@ -891,6 +896,10 @@ Gate: Quais.js and Pelagus work against the Rust node.
        lag, template availability, share counts and gossip failures without
        collecting miner identities or credentials.
 
+9. [x] Run the desktop practice chain on an isolated, stateful local node.
+       Allow test balances only on a fresh local chain with no peers or
+       transaction forwarding. Keep public chain validation unchanged.
+
 ## Phase 4: speed
 
 Gate: mainnet replay is at least as fast as Go and uses less memory.
@@ -1002,6 +1011,11 @@ Gate: mainnet replay is at least as fast as Go and uses less memory.
        wrapping_div call sites (share_rules, about 3%).
 
 Mining, block templates and Stratum come last.
+
+6. [x] Decouple compact recovery checkpoints from live state copies.
+       Keep the original version available through the checked handoff,
+       preserve the restart window and move independent body and ETX work
+       off the ordered execution path.
 
 ## Rules
 
@@ -1224,3 +1238,6 @@ Mining, block templates and Stratum come last.
 | 2026-12-18 | Phase 3.5 | Changed job delivery, share verification and variable difficulty. Two loopback workers exercise same-height replacements, donor changes, delayed submissions, a burst of heads and per-algorithm rejection counters. Offline proof tests cover SHA-256d, Scrypt and KawPoW. Reported field rates are unverified. |
 | 2026-12-18 | Phase 3.6 | Reproduced the live node callback panic on loopback and moved the snapshot to a blocking thread. Added an aggregate interval report for current and older Stratum dashboards. Fixtures exercise counter resets, idle algorithms, filtered output and missing diagnostics. |
 | 2026-12-18 | Phase 3.7 | A local Compact Full checkpoint at height 16 reproduced a first-template timeout in debug mode. Sharing completed epochs passed the original request deadline on the same fixture. The node matched Go's head, returned height 17 for all three template RPC rules and issued three loopback Stratum jobs. The cache test checks that reads preserve processor entries and order. |
+| 2026-12-21 | Phase 2.6 | Two local Colosseum receivers installed a pinned checkpoint at 7,682,000 and replayed 2,000 retained blocks. Both matched all ten execution roots and the reference set of 573,088 Qi outputs. Quiet and single-announcement connections closed a 103-block gap. A changed controller history was refused. |
+| 2026-12-21 | Phase 3.9 | The standalone local chain on ID 1337 passed funding, checkpoint recovery and refusal tests. Flow's disposable contract test exercised payment, expiry and refunds, including rejection of wrong secrets and repeat submissions. |
+| 2026-12-21 | Phase 4.6 | Replayed the Go export from genesis through 27,406 with receipts and background compaction. The final checkpoint reopened at the expected head. The replay recorded no inline compaction. Checkpoint tests also exercised interrupted writes and recovery from an earlier version of the same database. |

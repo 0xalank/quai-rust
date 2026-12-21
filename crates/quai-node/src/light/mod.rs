@@ -1,18 +1,8 @@
-//! `quai-node light`: Helios-style trustless light client and zero-storage
-//! mining node.
-//!
-//! Combines:
-//! 1. Bounded header-only P2P sync ([`sync`], [`store::LightHeaderStore`]):
-//!    validates PoW and PoEM fork choice locally with minimal RAM/disk.
-//! 2. Trustless Merkle-proof JSON-RPC ([`proof_rpc::LightView`]): verifies
-//!    every balance, nonce, storage slot, contract code, `quai_call`, and
-//!    transaction/receipt against locally validated header roots.
-//! 3. Zero-storage mining & Stratum v1:
-//!    - `--mine-workshares`: mines 100% consensus-valid workshares directly to
-//!      P2P gossip with zero chain state.
-//!    - `--builder-rpc <URL>`: pulls executed full-block templates from a
-//!      stateful builder node, verifies consensus rules locally, and mines both
-//!      valid full blocks and workshares via Stratum v1 with zero local state.
+//! Experimental header sync and proof-backed reads for `quai-node light`.
+//! Headers are rooted in genesis or an operator pin. Header score excludes
+//! full-block workshare accounting. A proof ties a read to a local root,
+//! without establishing that the local view is current or globally canonical.
+//! Mining and builder relay are optional, separate roles.
 pub mod proof_rpc;
 pub mod store;
 pub mod sync;
@@ -59,6 +49,22 @@ pub struct LightOptions {
 }
 
 pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
+    let anchor = o
+        .checkpoint_height
+        .map(|height| -> Result<_, String> {
+            if height == 0 {
+                return Err("use genesis sync without --light-checkpoint".into());
+            }
+            let pin = std::env::var("QUAI_LIGHT_CHECKPOINT_HASH").map_err(|_| {
+                "--light-checkpoint requires a trusted QUAI_LIGHT_CHECKPOINT_HASH".to_string()
+            })?;
+            let hash: quai_primitives::Hash = quai_primitives::decode_hex(&pin)
+                .map_err(|_| "invalid checkpoint hash")?
+                .try_into()
+                .map_err(|_| "checkpoint hash must be 32 bytes")?;
+            Ok((height, hash))
+        })
+        .transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("quai-light-io")
@@ -70,11 +76,19 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
 
     let chain = Chain::for_environment_and_location(&o.network, o.slice)
         .map_err(|e| format!("chain spec: {}", crate::processor::describe(&e)))?;
+    let cache = format!("headers-v2-{}-{}", o.slice[0], o.slice[1]);
     let db_path = o
         .datadir
         .join("light")
         .join(&chain.spec().environment)
-        .join("headers.redb");
+        // The old unpinned cache could contain disconnected headers. Keep it
+        // untouched. A pinned sync never shares a cache with a genesis sync.
+        .join(match anchor {
+            Some((h, hash)) => {
+                format!("{cache}-{h}-{}.redb", quai_primitives::encode_hex(&hash))
+            }
+            None => format!("{cache}.redb"),
+        });
     let store = LightHeaderStore::open(chain.clone(), &db_path, o.max_headers)?;
     let caches = Arc::new(SharedCaches::new(4).map_err(|e| format!("pow caches: {e}"))?);
 
@@ -269,6 +283,7 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
                 "id": peer_id,
                 "name": format!("quai-rust-light/{}", env!("CARGO_PKG_VERSION")),
                 "mode": mode_str,
+                "validation": if anchor.is_some() { "light-pinned" } else { "light" },
                 "network": env,
                 "slice": location,
                 "chainId": chain_id,
@@ -452,7 +467,7 @@ pub fn run_light(o: &LightOptions, log: &Log) -> Result<i32, String> {
         miner,
         peer_head,
         metrics,
-        o.checkpoint_height,
+        anchor,
         stop.clone(),
         *log,
     ));

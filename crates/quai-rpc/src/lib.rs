@@ -569,6 +569,11 @@ impl App {
 
     /// Check whether `method`'s namespace is enabled on `transport`.
     fn namespace_allowed(&self, transport: TransportKind, method: &str) -> bool {
+        // A public chain-read namespace must not grant use of the local
+        // MuSig2 key, even if the caller enabled every HTTP/WS namespace.
+        if method == "quai_signAuxTemplate" {
+            return transport == TransportKind::Ipc;
+        }
         let Some((ns, _)) = method.split_once('_') else {
             return true;
         };
@@ -1134,6 +1139,16 @@ pub fn router(app: Arc<App>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signer_requires_private_ipc_even_with_unrestricted_namespaces() {
+        let app = App::new(Config::default()).unwrap();
+        for transport in [TransportKind::Http, TransportKind::Ws] {
+            assert!(!app.namespace_allowed(transport, "quai_signAuxTemplate"));
+            assert!(app.namespace_allowed(transport, "quai_blockNumber"));
+        }
+        assert!(app.namespace_allowed(TransportKind::Ipc, "quai_signAuxTemplate"));
+    }
+
     async fn run(raw: &str, config: Config) -> Option<Value> {
         App::new(config)
             .unwrap()

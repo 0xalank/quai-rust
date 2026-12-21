@@ -93,6 +93,7 @@ pub const KEYS: &[&str] = &[
     "sync.peers",
     "sync.checkpoint_every",
     "sync.commit_every",
+    "sync.compact_every",
     "sync.archive",
     "sync.compact",
     "sync.compact_miner",

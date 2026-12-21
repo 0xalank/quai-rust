@@ -1,7 +1,7 @@
 //! Replay checkpoint files: `checkpoint-<height>.qrc`.
 //!
 //! A checkpoint holds everything a replay needs to continue after `height`
-//! except the execution state itself, which lives in `state-<height>.redb`
+//! except the execution state itself, which lives in `state-<file_height>.redb`
 //! (bound here by its version id and commitment) and the redemption history
 //! in `past.redb`. Layout (integers big-endian):
 //!
@@ -9,7 +9,8 @@
 //! magic "QUAI-REPLAY-CHECKPOINT-1\n"
 //! body  environment, genesis hash, reference revision, height, zone hash,
 //!       counters, context heads, ancestry windows (record bytes and append
-//!       snapshots), prime views, orders, and for --state: version id,
+//!       snapshots), prime views, orders, state flag (0 absent, 1 file at
+//!       checkpoint height, 2 followed by an earlier u64 file height), version id,
 //!       roots, digest, confirmation lists (with the region rollups in
 //!       checkpoints without a prime section);
 //!       then, in checkpoints of this version, the prime section: the prime
@@ -30,6 +31,10 @@
 //! the node; every later checkpoint of the run keeps the section. A run
 //! without the test flag and every replay refuse such a checkpoint, and
 //! binaries older than the section refuse it as trailing bytes.
+//!
+//! Stateful peer imports instead use flag 3 (pin, block, height). This is
+//! retained across all later checkpoints and requires the same explicit pin
+//! on resume. Neither regular replay nor the shadow tool accepts this mode.
 //!
 //! A writer writes `<name>.tmp`, syncs it, renames it and syncs the
 //! directory, so an interrupted write never replaces a complete checkpoint.
@@ -62,6 +67,9 @@ pub struct Counters {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateSection {
+    /// Recovery points can share an earlier database file. None retains
+    /// the original compact-checkpoint encoding, with the height as filename.
+    pub file_height: Option<u64>,
     pub version: Hash,
     pub evm: Hash,
     pub etx: Hash,
@@ -89,6 +97,12 @@ pub struct PrimeSection {
     /// (block, region rollup), oldest first.
     pub rollups: Vec<(Hash, Vec<u8>)>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAnchor {
+    pub pin: Hash,
+    pub block: Hash,
+    pub height: u64,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     pub environment: String,
@@ -104,9 +118,11 @@ pub struct Checkpoint {
     pub state: Option<StateSection>,
     pub prime: Option<PrimeSection>,
     /// The zone block (hash, height) a shadow bootstrap trusted: it and its
-    /// ancestry were not validated by this node. None: validated from the
-    /// genesis or from a checkpoint that was.
+    /// ancestry were not validated by this node.
     pub trusted: Option<(Hash, u64)>,
+    /// An explicitly pinned execution checkpoint. Both origin fields must
+    /// be absent for an ordinary genesis replay.
+    pub peer_anchor: Option<PeerAnchor>,
 }
 
 struct W(Vec<u8>);
@@ -256,7 +272,13 @@ impl Checkpoint {
         }
         match &self.state {
             Some(s) => {
-                w.u8(1);
+                match s.file_height {
+                    Some(height) => {
+                        w.u8(2);
+                        w.u64(height);
+                    }
+                    None => w.u8(1),
+                }
                 w.hash(&s.version);
                 w.hash(&s.evm);
                 w.hash(&s.etx);
@@ -295,6 +317,12 @@ impl Checkpoint {
             w.u8(2);
             w.hash(hash);
             w.u64(*height);
+        }
+        if let Some(anchor) = self.peer_anchor {
+            w.u8(3);
+            w.hash(&anchor.pin);
+            w.hash(&anchor.block);
+            w.u64(anchor.height);
         }
         let digest: Hash = Sha256::digest(&w.0).into();
         w.0.extend(digest);
@@ -375,7 +403,16 @@ impl Checkpoint {
         }
         let state = match r.u8()? {
             0 => None,
-            1 => {
+            tag @ (1 | 2) => {
+                let file_height = if tag == 2 {
+                    let file = r.u64()?;
+                    if file >= height {
+                        return Err(bad("checkpoint archive file height"));
+                    }
+                    Some(file)
+                } else {
+                    None
+                };
                 let version = r.hash()?;
                 let evm = r.hash()?;
                 let etx = r.hash()?;
@@ -389,6 +426,7 @@ impl Checkpoint {
                     confirmations.push((r.hash()?, r.bytes()?, r.opt_bytes()?));
                 }
                 Some(StateSection {
+                    file_height,
                     version,
                     evm,
                     etx,
@@ -431,14 +469,32 @@ impl Checkpoint {
                 rollups,
             })
         };
-        let trusted = if r.at == body.len() {
-            None
-        } else {
-            if r.u8()? != 2 {
-                return Err(bad("checkpoint trusted-block flag"));
+        let mut trusted = None;
+        let mut peer_anchor = None;
+        if r.at != body.len() {
+            match r.u8()? {
+                2 => trusted = Some((r.hash()?, r.u64()?)),
+                3 => {
+                    let anchor = PeerAnchor {
+                        pin: r.hash()?,
+                        block: r.hash()?,
+                        height: r.u64()?,
+                    };
+                    if anchor.height == 0
+                        || anchor.height > height
+                        || anchor.pin == [0; 32]
+                        || anchor.block == [0; 32]
+                        || (anchor.height == height && anchor.block != block)
+                        || state.is_none()
+                        || prime.is_none()
+                    {
+                        return Err(bad("checkpoint peer anchor"));
+                    }
+                    peer_anchor = Some(anchor);
+                }
+                _ => return Err(bad("checkpoint trusted-block flag")),
             }
-            Some((r.hash()?, r.u64()?))
-        };
+        }
         if r.at != body.len() {
             return Err(bad("checkpoint trailing bytes"));
         }
@@ -455,6 +511,7 @@ impl Checkpoint {
             state,
             prime,
             trusted,
+            peer_anchor,
         })
     }
 }
@@ -515,6 +572,24 @@ pub fn read(path: &Path) -> io::Result<Checkpoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pins_survive_encoding_and_never_mix_with_shadow_or_header_checkpoints() {
+        let mut cp = sample(true, true, false);
+        cp.peer_anchor = Some(PeerAnchor {
+            pin: [7; 32],
+            block: cp.block,
+            height: cp.height,
+        });
+        assert_eq!(Checkpoint::decode(&cp.encode()).unwrap(), cp);
+        cp.trusted = Some(([1; 32], 1));
+        assert!(Checkpoint::decode(&cp.encode()).is_err());
+        cp.trusted = None;
+        cp.peer_anchor.as_mut().unwrap().height += 1;
+        assert!(Checkpoint::decode(&cp.encode()).is_err());
+        cp.peer_anchor.as_mut().unwrap().height -= 2;
+        cp.state = None;
+        assert!(Checkpoint::decode(&cp.encode()).is_err());
+    }
     fn sample(state: bool, prime: bool, trusted: bool) -> Checkpoint {
         Checkpoint {
             environment: "colosseum".into(),
@@ -543,6 +618,7 @@ mod tests {
             prime_views: vec![vec![8; 20]],
             orders: vec![([6; 32], 2)],
             state: state.then(|| StateSection {
+                file_height: None,
                 version: [7; 32],
                 evm: [8; 32],
                 etx: [9; 32],
@@ -563,8 +639,18 @@ mod tests {
                 rollups: vec![([15; 32], vec![0, 0, 0, 0])],
             }),
             trusted: trusted.then_some(([16; 32], 9_000)),
+            peer_anchor: None,
         }
     }
+    #[test]
+    fn archive_locator_round_trip_and_invalid_file() {
+        let mut cp = sample(true, true, false);
+        cp.state.as_mut().unwrap().file_height = Some(2);
+        assert_eq!(Checkpoint::decode(&cp.encode()).unwrap(), cp);
+        cp.state.as_mut().unwrap().file_height = Some(cp.height + 1);
+        assert!(Checkpoint::decode(&cp.encode()).is_err());
+    }
+
     #[test]
     fn encoding_round_trips_and_any_changed_byte_is_rejected() {
         for (state, prime, trusted) in [

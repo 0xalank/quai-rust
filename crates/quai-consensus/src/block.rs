@@ -445,11 +445,75 @@ fn explain(
     }
 }
 
+/// Successful, context-specific body checks on immutable local records.
+/// Holding strong references prevents address reuse. Neither an equal block
+/// hash nor a different view of the same work header authorizes a cache hit.
+#[derive(Default)]
+pub struct BodyMemo([Option<Arc<Record>>; 3]);
+
+impl BodyMemo {
+    pub fn prepare(records: [Option<Arc<Record>>; 3]) -> Self {
+        let mut checked = Self::default();
+        for (c, record) in records.into_iter().enumerate() {
+            if let Some(r) = record {
+                // The ordered pass must diagnose failures in its original
+                // order, including invalid parent links ahead of bad bodies.
+                if body(&r, c).is_ok() {
+                    checked.0[c] = Some(r);
+                }
+            }
+        }
+        checked
+    }
+    fn covers(&self, context: usize, record: &Arc<Record>) -> bool {
+        self.0[context]
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, record))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn body_memo_requires_success_and_identity_in_the_same_context() {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/protocol/canonical.json")).unwrap();
+    let zone = corpus["branches"][0]["vectors"][0]["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["context"] == 2)
+        .unwrap();
+    let raw = quai_primitives::decode_hex(zone["work_object"].as_str().unwrap()).unwrap();
+    let record = Arc::new(Record::decode(&raw).unwrap());
+    let memo = BodyMemo::prepare([None, None, Some(record.clone())]);
+    assert!(memo.covers(2, &record));
+    assert!(!memo.covers(1, &record));
+    assert!(!memo.covers(2, &Arc::new((*record).clone())));
+    let mut bad = (*record).clone();
+    bad.header = Chain::for_environment("local")
+        .unwrap()
+        .genesis()
+        .header()
+        .clone();
+    let bad = Arc::new(bad);
+    assert!(body(&bad, 2).is_err());
+    assert!(!BodyMemo::prepare([None, None, Some(bad.clone())]).covers(2, &bad));
+}
+
 /// Every rule of a block that needs no execution state.
 pub fn check(
     v: &mut Verifier,
     parent: &Parent<'_>,
     records: [Option<Arc<Record>>; 3],
+) -> Result<Checked, Failure> {
+    check_with_bodies(v, parent, records, BodyMemo::default())
+}
+
+pub(crate) fn check_with_bodies(
+    v: &mut Verifier,
+    parent: &Parent<'_>,
+    records: [Option<Arc<Record>>; 3],
+    bodies: BodyMemo,
 ) -> Result<Checked, Failure> {
     let zone = records[2]
         .clone()
@@ -481,9 +545,12 @@ pub fn check(
     // Body commitments.
     for (c, r) in records.iter().enumerate() {
         if let Some(r) = r {
-            body(r, c)?;
+            if !bodies.covers(c, r) {
+                body(r, c)?;
+            }
         }
     }
+    drop(bodies);
     // The block proof-of-work (a memo hit when a worker already proved it).
     if let Err(e) = v.verify_header_proof(zone.header()) {
         let w = zone.header().wire();

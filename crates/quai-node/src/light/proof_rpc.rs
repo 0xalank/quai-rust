@@ -1225,6 +1225,9 @@ impl ChainView for LightView {
         let Some(block) = self.store.block_by_hash(&bh) else {
             return Ok(None);
         };
+        if self.store.canonical_hash(block.number) != Some(bh) {
+            return Ok(None);
+        }
         let payload = v.verify_block_txs(&block)?;
         for (i, txh) in payload.tx_hashes.iter().enumerate() {
             if txh == hash {

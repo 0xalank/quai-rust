@@ -1,4 +1,4 @@
-//! Serial zone execution composition. A successful report checks execution
+//! Ordered zone execution. A successful report checks execution
 //! commitments, never header/proof/hierarchy admission or canonical publication.
 use crate::{
     economics, fields,
@@ -12,6 +12,7 @@ use crate::{
 };
 use crypto_bigint::U1024;
 use quai_execution::{
+    etx::EtxState,
     evm::{
         self,
         calls::Environment,
@@ -34,13 +35,77 @@ use quai_primitives::{
     work::Context as BodyContext,
     Hash, Header,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread::{Builder, JoinHandle},
+};
+
+/// The ETX queue is immutable after the transaction loop. Warm its shared
+/// trie cache while payouts, trimming and the account root are computed.
+/// Neither results nor validation errors cross this channel. The ordered
+/// verifier always reads the actual queue and checks the header itself.
+struct EtxWorker {
+    jobs: Option<SyncSender<(EtxState, SyncSender<()>)>>,
+    handle: Option<JoinHandle<()>>,
+}
+impl EtxWorker {
+    fn start() -> Option<Self> {
+        let (jobs, input) = mpsc::sync_channel::<(EtxState, SyncSender<()>)>(1);
+        let handle = Builder::new()
+            .name("etx-root".into())
+            .spawn(move || {
+                while let Ok((queue, done)) = input.recv() {
+                    let _ = queue.root();
+                    let _ = done.send(());
+                }
+            })
+            .ok()?;
+        Some(Self {
+            jobs: Some(jobs),
+            handle: Some(handle),
+        })
+    }
+    fn warm(&self, queue: &EtxState) -> Option<Receiver<()>> {
+        let (done, wait) = mpsc::sync_channel(1);
+        self.jobs.as_ref()?.try_send((queue.clone(), done)).ok()?;
+        Some(wait)
+    }
+}
+impl Drop for EtxWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn etx_warming_is_bound_to_the_snapshot_even_if_execution_moves_on() {
+    let worker = EtxWorker::start().unwrap();
+    let mut queue = EtxState::default();
+    queue.set_auxiliary(vec![42; 32], vec![1]).unwrap();
+    let old = queue.clone();
+    let wait = worker.warm(&queue).unwrap();
+    queue.set_auxiliary(vec![42; 32], vec![2]).unwrap();
+    wait.recv().unwrap();
+    let mut serial = EtxState::default();
+    serial.set_auxiliary(vec![42; 32], vec![2]).unwrap();
+    assert_eq!(serial.root().unwrap(), queue.root().unwrap());
+    assert_ne!(old.root().unwrap(), queue.root().unwrap());
+    // An earlier validation error can drop the waiter without blocking shutdown.
+    drop(worker.warm(&queue));
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub world: World,
     pub utxos: UtxoState,
 }
 pub struct Profile {
+    etx_worker: Option<EtxWorker>,
     chain_id: Uint,
     location: [u8; 2],
     genesis: BTreeSet<Hash>,
@@ -59,11 +124,19 @@ impl Profile {
             return Err(Error::Invalid("zone execution profile"));
         }
         Ok(Self {
+            etx_worker: None,
             chain_id,
             location,
             genesis,
             official_allocations,
         })
+    }
+    /// Opt in for multi-worker replay. Failure to spawn or enqueue leaves
+    /// the same root computation on the ordered thread.
+    pub fn enable_parallel_roots(&mut self) {
+        if self.etx_worker.is_none() {
+            self.etx_worker = EtxWorker::start();
+        }
     }
     pub fn official(
         chain_id: Uint,
@@ -86,6 +159,7 @@ impl Profile {
     }
     pub(crate) fn from_private(p: &PrivateChain) -> Result<Self, Error> {
         Ok(Self {
+            etx_worker: None,
             chain_id: Uint::from_u64(p.chain_id),
             location: p.location,
             genesis: BTreeSet::from([p.genesis[2].id()]),
@@ -479,6 +553,14 @@ fn inner<const OFFICIAL_ALLOCATIONS: bool, F: FnMut(&Header) -> Result<Hash, Err
     {
         return Err(invalid("ETX gas range"));
     }
+    let etx_work = if verify_commitments && (!inbound.is_empty() || etx_count != 0) {
+        profile
+            .etx_worker
+            .as_ref()
+            .and_then(|w| w.warm(state.world.etxs()))
+    } else {
+        None
+    };
     let expected_avg = payouts::average_fees(block, &parent, genesis, &quote, quai_fees, qi_fees)?;
     let total_fees = add(quai_fees, payouts::convert_qi(&quote, qi_fees)?)?;
     if expected_avg != uint(&body.avg_tx_fees)? || total_fees != uint(&body.total_fees)? {
@@ -559,12 +641,17 @@ fn inner<const OFFICIAL_ALLOCATIONS: bool, F: FnMut(&Header) -> Result<Hash, Err
                     "execution account root",
                 ),
                 (
-                    state
-                        .world
-                        .etxs()
-                        .root()
-                        .map_err(|error| state_error(error, Error::ResourceLimit("ETX root")))?
-                        == fields::hash32(&body.etx_set_root, "missing etx set root")?,
+                    {
+                        if let Some(wait) = etx_work {
+                            let _ = wait.recv();
+                        }
+                        state
+                            .world
+                            .etxs()
+                            .root()
+                            .map_err(|error| state_error(error, Error::ResourceLimit("ETX root")))?
+                            == fields::hash32(&body.etx_set_root, "missing etx set root")?
+                    },
                     "execution ETX root",
                 ),
                 (

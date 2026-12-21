@@ -17,6 +17,7 @@ pub mod log;
 pub mod metrics;
 pub mod miner;
 pub mod node;
+pub mod peer_state;
 pub mod peers;
 pub mod pow;
 pub mod processor;

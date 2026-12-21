@@ -104,7 +104,12 @@ impl Reader {
             decoded: AtomicUsize::new(0),
         })
     }
-    fn decode(&self, snapshot: &Snapshot, address: Address, raw: &[u8]) -> io::Result<Account> {
+    pub(super) fn decode(
+        &self,
+        snapshot: &Snapshot,
+        address: Address,
+        raw: &[u8],
+    ) -> io::Result<Account> {
         need(
             raw.len() == 164 && raw[..20] == address,
             "account record key/width",

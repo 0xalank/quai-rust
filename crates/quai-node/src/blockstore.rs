@@ -26,6 +26,7 @@
 //!   denomination and address as `qi::encode_denomination_address` writes
 //!   them, lock);
 //! - `spent`: number -> the address-index entries the block removed;
+//! - `replaced`: number -> prior owners of overwritten outputs, for rollback only;
 //! - `address`: address || outpoint -> (), the unspent outputs by address;
 //! - `outpoint`: outpoint -> address, for removals.
 //!
@@ -49,6 +50,7 @@ const ENTROPY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks.entr
 const TXS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks.txs.v1");
 const CREATED: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks.created.v1");
 const SPENT: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks.spent.v1");
+const REPLACED: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks.replaced.v1");
 const ADDR: TableDefinition<&[u8], ()> = TableDefinition::new("blocks.address.v1");
 const OUTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks.outpoint.v1");
 /// Prime and region views by context and hash ([ctx] ++ hash), kept after a
@@ -509,6 +511,7 @@ impl BlockStore {
                 CANON,
                 CREATED,
                 SPENT,
+                REPLACED,
                 BLOOMS,
                 WORKSHARES_AT,
                 DONORS_AT,
@@ -709,14 +712,32 @@ impl BlockStore {
                     spent.push((*p, a));
                 }
             }
+            // Historical raw membership can replace an existing outpoint
+            // without spending it. Save its original owner exactly once,
+            // separately from the RPC journal of actual spends and trims.
+            let mut replaced = vec![];
+            let mut owners = std::collections::BTreeMap::new();
             for c in &u.created {
-                addr.insert(address_key(&c.address.first20(), &c.point).as_slice(), ())
+                owners.insert(c.point, c.address.first20());
+            }
+            for (point, owner) in owners {
+                if let Some(old) = outs
+                    .insert(outpoint_key(&point).as_slice(), owner.as_slice())
+                    .map_err(store_err)?
+                {
+                    let previous: Address = old.value().try_into().map_err(bad)?;
+                    addr.remove(address_key(&previous, &point).as_slice())
+                        .map_err(store_err)?;
+                    replaced.push((point, previous));
+                }
+                addr.insert(address_key(&owner, &point).as_slice(), ())
                     .map_err(store_err)?;
-                outs.insert(
-                    outpoint_key(&c.point).as_slice(),
-                    c.address.first20().as_slice(),
-                )
-                .map_err(store_err)?;
+            }
+            if !replaced.is_empty() {
+                w.open_table(REPLACED)
+                    .map_err(store_err)?
+                    .insert(a.number, encode_spent(&replaced).as_slice())
+                    .map_err(store_err)?;
             }
             w.open_table(CREATED)
                 .map_err(store_err)?
@@ -804,6 +825,7 @@ impl BlockStore {
             let mut txs = w.open_table(TXS).map_err(store_err)?;
             let mut created = w.open_table(CREATED).map_err(store_err)?;
             let mut spent = w.open_table(SPENT).map_err(store_err)?;
+            let mut replaced = w.open_table(REPLACED).map_err(store_err)?;
             let mut addr = w.open_table(ADDR).map_err(store_err)?;
             let mut outs = w.open_table(OUTS).map_err(store_err)?;
             let mut dom_canon = w.open_table(DOM_CANON).map_err(store_err)?;
@@ -922,12 +944,11 @@ impl BlockStore {
                             .map_err(store_err)?;
                     }
                 }
-                if let Some(raw) = spent
-                    .remove(n)
-                    .map_err(store_err)?
-                    .map(|v| v.value().to_vec())
-                {
-                    for (p, a) in decode_spent(&raw)? {
+                for journal in [&mut spent, &mut replaced] {
+                    let Some(raw) = journal.remove(n).map_err(store_err)? else {
+                        continue;
+                    };
+                    for (p, a) in decode_spent(raw.value())? {
                         addr.insert(address_key(&a, &p).as_slice(), ())
                             .map_err(store_err)?;
                         outs.insert(outpoint_key(&p).as_slice(), a.as_slice())
@@ -986,6 +1007,7 @@ impl BlockStore {
             let mut txs = w.open_table(TXS).map_err(store_err)?;
             let mut created = w.open_table(CREATED).map_err(store_err)?;
             let mut spent = w.open_table(SPENT).map_err(store_err)?;
+            let mut replaced = w.open_table(REPLACED).map_err(store_err)?;
             let mut dom_canon = w.open_table(DOM_CANON).map_err(store_err)?;
             let mut dom_blocks = w.open_table(DOM_BLOCKS).map_err(store_err)?;
             let mut dom_at = w.open_table(DOM_AT).map_err(store_err)?;
@@ -1001,6 +1023,7 @@ impl BlockStore {
                 let _ = blooms.remove(n).map_err(store_err)?;
                 let _ = created.remove(n).map_err(store_err)?;
                 let _ = spent.remove(n).map_err(store_err)?;
+                let _ = replaced.remove(n).map_err(store_err)?;
                 let _ = locked_deltas.remove(n).map_err(store_err)?;
                 let _ = state_versions.remove(n).map_err(store_err)?;
                 let Some(hash_raw) = canon
@@ -1092,6 +1115,17 @@ impl BlockStore {
     /// Index unspent outputs that exist before the store's first block (a
     /// store that starts at a checkpoint), durably.
     pub fn seed_utxos(&mut self, list: &[Created]) -> io::Result<()> {
+        self.seed_output_index(|put| {
+            for c in list {
+                put(c.point, c.address.first20())?;
+            }
+            Ok(())
+        })
+    }
+    pub(crate) fn seed_output_index(
+        &mut self,
+        scan: impl FnOnce(&mut dyn FnMut(OutPoint, Address) -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if !self.utxos {
             return Ok(());
         }
@@ -1100,15 +1134,13 @@ impl BlockStore {
         {
             let mut addr = w.open_table(ADDR).map_err(store_err)?;
             let mut outs = w.open_table(OUTS).map_err(store_err)?;
-            for c in list {
-                addr.insert(address_key(&c.address.first20(), &c.point).as_slice(), ())
+            scan(&mut |point, address| {
+                addr.insert(address_key(&address, &point).as_slice(), ())
                     .map_err(store_err)?;
-                outs.insert(
-                    outpoint_key(&c.point).as_slice(),
-                    c.address.first20().as_slice(),
-                )
-                .map_err(store_err)?;
-            }
+                outs.insert(outpoint_key(&point).as_slice(), address.as_slice())
+                    .map_err(store_err)?;
+                Ok(())
+            })?;
         }
         w.commit().map_err(store_err)
     }
@@ -1403,6 +1435,48 @@ mod tests {
             utxos,
         }
     }
+    #[test]
+    fn compact_rpc_reuses_pages_with_live_views_and_short_request_pins() {
+        use crate::{rpc_view::ExportView, spec::Chain};
+        use quai_rpc::view::ChainView;
+
+        let path = tmp("rpc-reuse");
+        let mut store = BlockStore::open(&path, true).unwrap();
+        let chain = Chain::for_environment("colosseum").unwrap();
+        let (view, live) =
+            ExportView::live(chain, store.reader().unwrap(), (0, [0; 32]), None).unwrap();
+        let shared = view.share();
+        let mut parent = [0; 32];
+        for batch in 0..24u64 {
+            let pin = shared.pinned().unwrap();
+            let end = (batch + 1) * 64;
+            for n in end - 64..end {
+                let mut entry = block(n % 200, parent, vec![], None);
+                entry.number = n;
+                entry.hash[..8].copy_from_slice(&n.to_be_bytes());
+                parent = entry.hash;
+                entry.block = vec![0x42; 32768];
+                store.stage(entry).unwrap();
+            }
+            store.flush(true).unwrap();
+            store.prune_below(end - 64).unwrap();
+            live.publish(store.reader().unwrap(), (end - 1, parent), None);
+            assert_eq!(pin.head(), (end - 64).saturating_sub(1));
+            assert_eq!(shared.hash_at(end - 1), Some(parent));
+            if batch > 0 {
+                assert!(view.hash_at(end - 65).is_none());
+            }
+        }
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        eprintln!("24 batches, 48 MiB payload, 2 MiB window: {bytes} file bytes");
+        // Allow tree pages, indexing, a request pin and redb allocation slack.
+        assert!(
+            bytes < 32 * 1024 * 1024,
+            "old RPC readers pinned pruned pages"
+        );
+        drop((view, shared, live, store));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
     fn point(i: u8) -> OutPoint {
         OutPoint {
             hash: [i; 32],
@@ -1477,6 +1551,56 @@ mod tests {
         assert_eq!(r.outpoints(&[7; 20]).unwrap(), vec![point(2)]);
         assert!(r.outpoints(&l.address.last20()).unwrap().is_empty());
     }
+    #[test]
+    fn checkpoint_output_owners_survive_legacy_overwrites_and_rollback() {
+        let path = tmp("checkpoint-owners");
+        let mut store = BlockStore::open(&path, true).unwrap();
+        let base = block(4, [0; 32], vec![], None);
+        store.stage(base.clone()).unwrap();
+        store
+            .seed_utxos(&[created(1, 7), created(2, 7), created(3, 7)])
+            .unwrap();
+        store.flush(true).unwrap();
+        // A historical creation can replace raw membership without a Qi
+        // spend. Test a different owner, the same owner, a real spend plus
+        // recreation, and a repeated creation first seen in this block.
+        let next = block(
+            5,
+            base.hash,
+            vec![],
+            Some(UtxoChanges {
+                created: vec![
+                    created(1, 8),
+                    created(2, 7),
+                    created(3, 8),
+                    created(4, 8),
+                    created(4, 8),
+                ],
+                removed: vec![point(3)],
+            }),
+        );
+        store.stage(next).unwrap();
+        store.flush(true).unwrap();
+        let r = store.reader().unwrap();
+        assert_eq!(r.outpoints(&[7; 20]).unwrap(), vec![point(2)]);
+        assert_eq!(
+            r.outpoints(&[8; 20]).unwrap(),
+            vec![point(1), point(3), point(4)]
+        );
+        assert_eq!(r.spent(5).unwrap(), Some(vec![(point(3), [7; 20])]));
+        drop((r, store));
+        let mut store = BlockStore::open(&path, true).unwrap();
+        store.rollback_to(4).unwrap();
+        let r = store.reader().unwrap();
+        assert_eq!(
+            r.outpoints(&[7; 20]).unwrap(),
+            vec![point(1), point(2), point(3)]
+        );
+        assert!(r.outpoints(&[8; 20]).unwrap().is_empty());
+        drop((r, store));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn indexes_follow_appends_and_rollbacks() {
         let path = tmp("index");

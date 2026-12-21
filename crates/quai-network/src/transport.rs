@@ -207,6 +207,10 @@ impl WireStream {
             failed: false,
         }
     }
+    /// Discard this stream while keeping its concurrency slot for a replacement.
+    pub(crate) fn into_permit(self) -> OwnedSemaphorePermit {
+        self._permit
+    }
     pub async fn read(&mut self) -> io::Result<Vec<u8>> {
         if self.failed {
             return Err(io::Error::other("Quai stream failed; reconnect"));

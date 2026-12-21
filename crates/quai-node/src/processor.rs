@@ -134,6 +134,10 @@ pub struct Timing {
     pub read_decode: Duration,
     pub wait_pow: Duration,
     pub ordered_checks: Duration,
+    /// Wall time on the ordered path. Never add these to ordered_checks.
+    pub state_commits: Duration,
+    pub checkpoint: Duration,
+    pub inline_compaction: Duration,
 }
 impl Summary {
     /// Zone heights per second in this run.
@@ -220,6 +224,9 @@ impl Summary {
                 "read_decode": self.timing.read_decode.as_secs_f64(),
                 "wait_pow": self.timing.wait_pow.as_secs_f64(),
                 "ordered_checks": self.timing.ordered_checks.as_secs_f64(),
+                "state_commits": self.timing.state_commits.as_secs_f64(),
+                "checkpoint": self.timing.checkpoint.as_secs_f64(),
+                "inline_compaction": self.timing.inline_compaction.as_secs_f64(),
             },
             "failure": self.failure.as_ref().map(|f| serde_json::json!({
                 "zone_height": f.zone_height,
@@ -247,12 +254,28 @@ fn hex(h: &[u8]) -> String {
     encode_hex(h)
 }
 
-/// A decoded zone height waiting for its proof-of-work result.
-struct Slot {
-    seq: u64,
+enum Pending {
+    Local(Box<Slot>),
+    Worker(std::sync::mpsc::Receiver<crate::pow::Prepared>),
+}
+/// Immutable decoded records travel with their independently checked bodies.
+pub(crate) struct Slot {
     height: Height,
-    records: [Option<Result<Record, Error>>; 3],
-    submitted: bool,
+    records: [Option<Result<Arc<Record>, Error>>; 3],
+    bodies: block::BodyMemo,
+}
+impl Slot {
+    pub(crate) fn prepare(&mut self, seq: u64) -> Option<Job> {
+        let zone = self.records[2].as_ref()?.as_ref().ok()?;
+        self.bodies = block::BodyMemo::prepare(std::array::from_fn(|i| {
+            self.records[i].as_ref()?.as_ref().ok().cloned()
+        }));
+        Some(Job {
+            seq,
+            header: zone.header().clone(),
+            uncles: zone.uncles().unwrap_or_default(),
+        })
+    }
 }
 
 struct Checker {
@@ -279,6 +302,7 @@ struct Checker {
     /// The zone block a shadow bootstrap trusted (test tool): it and its
     /// ancestry were not validated here. Every checkpoint carries it on.
     trusted: Option<(Hash, u64)>,
+    peer_anchor: Option<checkpoint::PeerAnchor>,
     /// The RPC's live view: unlock events and the rolling fee window.
     live: Option<Arc<crate::rpc_view::Live>>,
     fees: RollingFees,
@@ -394,6 +418,7 @@ impl Checker {
             state,
             chain,
             trusted: None,
+            peer_anchor: None,
         }
     }
     fn remember_order(&mut self, id: Hash, order: u8) {
@@ -550,6 +575,7 @@ impl Checker {
             state,
             prime: Some(self.prime_section(controller)),
             trusted: self.trusted,
+            peer_anchor: self.peer_anchor,
         })
     }
     /// The prime controller state and the recent region rollups.
@@ -630,6 +656,7 @@ impl Checker {
             return Err("checkpoint zone head is not its block".into());
         }
         self.trusted = cp.trusted;
+        self.peer_anchor = cp.peer_anchor;
         self.restore_prime(cp, rollups)
     }
     /// The prime controller state and region rollups of a checkpoint. A
@@ -782,7 +809,7 @@ impl Checker {
                     n.to_string(),
                 ));
             }
-            records[c.index()] = Some(Arc::new(record.clone()));
+            records[c.index()] = Some(record.clone());
         }
         let zone = records[2].clone().ok_or_else(|| {
             fail(
@@ -841,8 +868,12 @@ impl Checker {
                     controller,
                     now,
                 };
-                self.verifier
-                    .validate_block(&parent, records, Some(&mut parent_state))
+                self.verifier.validate_block_with_bodies(
+                    &parent,
+                    records,
+                    Some(&mut parent_state),
+                    slot.bodies,
+                )
             }
             None => {
                 let known = state::KnownView {
@@ -859,8 +890,12 @@ impl Checker {
                     controller,
                     now,
                 };
-                self.verifier
-                    .validate_block::<block::NoPast>(&parent, records, None)
+                self.verifier.validate_block_with_bodies::<block::NoPast>(
+                    &parent,
+                    records,
+                    None,
+                    slot.bodies,
+                )
             }
         }
         .map_err(|f| Fail {
@@ -1124,21 +1159,6 @@ impl Checker {
             utxos: self.state.as_ref().map(|_| UtxoChanges::default()),
         })
     }
-    /// Every unspent output at the head, to seed a new store's address index.
-    fn all_utxos(&self) -> Option<Vec<Created>> {
-        let st = self.state.as_ref()?;
-        let all = st.state.utxos.materialize().ok()?;
-        Some(
-            all.iter()
-                .map(|(p, u)| Created {
-                    point: *p,
-                    denomination: u.denomination,
-                    address: u.address.clone(),
-                    lock: u.lock.clone(),
-                })
-                .collect(),
-        )
-    }
 }
 fn extract_donor_pow_hash(header: &quai_primitives::Header) -> Option<Hash> {
     let aux_bytes = header.wire().aux_pow.as_deref()?;
@@ -1385,17 +1405,16 @@ fn decode_reason(bytes: &[u8], e: &Error) -> String {
         None => describe(e),
     }
 }
-fn decode(height: Height, seq: u64) -> Slot {
+pub(crate) fn decode(height: Height) -> Slot {
     let records = std::array::from_fn(|c| {
         height.records[c]
             .as_ref()
-            .map(|raw| Record::decode(&raw.block))
+            .map(|raw| Record::decode(&raw.block).map(Arc::new))
     });
     Slot {
-        seq,
         height,
         records,
-        submitted: false,
+        bodies: Default::default(),
     }
 }
 
@@ -1410,6 +1429,11 @@ pub fn checkpoint_dir(datadir: &Path, chain: &Chain, state: bool) -> PathBuf {
         "headers"
     })
 }
+
+mod local;
+mod peer;
+pub(crate) use peer::verify_peer_window;
+
 /// A loaded and checked checkpoint, ready to continue.
 struct Resumed {
     checkpoint: Checkpoint,
@@ -1422,12 +1446,16 @@ fn load_checkpoint(
     chain: &Chain,
     state: bool,
     shadow: bool,
+    pin: Option<Hash>,
 ) -> Result<Option<Resumed>, String> {
     let list = checkpoint::list(dir).map_err(io_err("checkpoint directory"))?;
     let Some((height, path)) = list.first() else {
         return Ok(None);
     };
     let cp = checkpoint::read(path).map_err(|e| format!("checkpoint {height} rejected: {e}"))?;
+    if cp.peer_anchor.map(|a| a.pin) != pin {
+        return Err(format!("checkpoint {height} rejected: peer bootstrap requires the original --state-bootstrap pin and a separate data directory from genesis replay"));
+    }
     if let (Some((hash, at)), false) = (cp.trusted, shadow) {
         return Err(format!(
             "checkpoint {height} rejected: it continues a shadow run (a test tool) whose bootstrap trusted zone block {} at {at}; that block and its ancestry were not validated by this node. Without --shadow-bootstrap the node starts only from the genesis or from a checkpoint it validated itself: use another data directory",
@@ -1466,22 +1494,11 @@ fn load_checkpoint(
         }
         Some(section) => {
             let profile = state::profile_for(chain).map_err(|e| describe(&e))?;
-            let commitment = quai_execution::state_store::Commitment {
-                roots: quai_execution::state_image::Roots {
-                    evm: section.evm,
-                    etx: section.etx,
-                    utxo: section.utxo,
-                    accounts: section.accounts,
-                    utxo_count: section.utxo_count,
-                },
-                digest: section.digest,
-            };
-            let store = StateStore::open(
+            let store = StateStore::open_checkpoint(
                 dir,
                 store::profile(&chain.spec().environment, &chain.genesis_hash()),
-                *height,
-                section.version,
-                commitment,
+                &cp,
+                None,
             )
             .map_err(|e| format!("checkpoint {height} rejected: {e}"))?;
             let mut past = PastDb::open(&dir.join("past.redb")).map_err(io_err("past.redb"))?;
@@ -1512,6 +1529,7 @@ fn prune(
     dir: &Path,
     state: Option<&mut StateReplay>,
     keep_checkpoints: usize,
+    published: &Checkpoint,
 ) -> Result<(), String> {
     let keep_n = keep_checkpoints.max(1);
     let list = checkpoint::list(dir).map_err(io_err("checkpoint directory"))?;
@@ -1519,6 +1537,30 @@ fn prune(
     let Some(&floor) = keep.last() else {
         return Ok(());
     };
+    // A recovery point can name a much older file. Resolve every retained
+    // locator *before* any removal. The common single-checkpoint path does
+    // not reread or re-decode the just-published checkpoint.
+    let mut files = std::collections::BTreeSet::new();
+    if let Some(st) = state.as_deref() {
+        files.insert(st.store.file_height);
+        for (h, path) in list.iter().take(keep_n) {
+            let prior;
+            let cp = if *h == published.height {
+                published
+            } else {
+                prior = checkpoint::read(path).map_err(io_err("retained checkpoint"))?;
+                &prior
+            };
+            if cp.height != *h || cp.genesis != published.genesis {
+                return Err("retained checkpoint identity mismatch".into());
+            }
+            let s = cp
+                .state
+                .as_ref()
+                .ok_or("retained checkpoint has no state")?;
+            files.insert(s.file_height.unwrap_or(*h));
+        }
+    }
     for (_, path) in list.iter().skip(keep_n) {
         std::fs::remove_file(path).map_err(io_err("old checkpoint"))?;
     }
@@ -1530,8 +1572,15 @@ fn prune(
             .strip_prefix("state-")
             .and_then(|n| n.strip_suffix(".redb"))
             .and_then(|n| n.parse::<u64>().ok())
-            .is_some_and(|h| h < floor && !keep.contains(&h));
-        if old_state || name.ends_with(".tmp") {
+            .is_some_and(|h| h < floor && !files.contains(&h));
+        let interrupted = [("state-", ".redb.tmp"), ("checkpoint-", ".qrc.tmp")]
+            .iter()
+            .any(|(prefix, suffix)| {
+                name.strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix(suffix))
+                    .is_some_and(|s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_digit()))
+            });
+        if old_state || interrupted {
             std::fs::remove_file(entry.path()).map_err(io_err("old state file"))?;
         }
     }
@@ -1578,6 +1627,23 @@ pub struct Settings {
     /// `--compact` / `--compact-miner` uses 1 after atomic write+rename).
     pub keep_checkpoints: usize,
 }
+// A restart rolls the block store back to the last durable checkpoint.
+// A compact window can be shorter than the interval between checkpoints.
+fn prune_target(height: u64, keep: u64, checkpoint: Option<u64>) -> u64 {
+    height
+        .saturating_sub(keep)
+        .min(checkpoint.unwrap_or(height))
+}
+
+#[cfg(test)]
+#[test]
+fn compact_keeps_checkpoint_until_its_replacement_is_durable() {
+    assert_eq!(prune_target(3_840, 1_000, Some(2_000)), 2_000);
+    assert_eq!(prune_target(4_096, 1_000, Some(4_000)), 3_096);
+    assert_eq!(prune_target(1_536, 256, Some(0)), 0);
+    assert_eq!(prune_target(1_536, 256, None), 1_280);
+}
+
 /// Staged blocks the store writes in one non-durable transaction.
 const STORE_BATCH: usize = 256;
 /// Heights between two published heads while the node is behind.
@@ -1585,6 +1651,8 @@ const PUBLISH_EVERY: u64 = 1_000;
 
 /// The per-height pipeline, its ancestry window and its durable state.
 pub struct Processor {
+    // Drop the worker before the exclusive state writer on every error path.
+    compaction: store::compaction::Schedule,
     checker: Checker,
     /// The proof-of-work workers; `finish` stops them.
     pool: Option<Pool>,
@@ -1593,7 +1661,7 @@ pub struct Processor {
     summary: Summary,
     started: Instant,
     start: u64,
-    ahead: VecDeque<Slot>,
+    ahead: VecDeque<Pending>,
     seq: u64,
     verify_first: bool,
     stop: Arc<AtomicBool>,
@@ -1616,6 +1684,22 @@ impl Processor {
         caches: Option<Arc<SharedCaches>>,
         started: Instant,
     ) -> Result<Self, String> {
+        Self::open_with_pin(chain, settings, caches, started, None)
+    }
+
+    /// A peer-derived lineage always requires the operator's original pin.
+    pub fn open_with_pin(
+        chain: Arc<Chain>,
+        settings: Settings,
+        caches: Option<Arc<SharedCaches>>,
+        started: Instant,
+        pin: Option<Hash>,
+    ) -> Result<Self, String> {
+        if pin.is_some()
+            && (!settings.resume || !settings.state || settings.shadow || settings.archive)
+        {
+            return Err("peer bootstrap needs stateful, non-archive resume".into());
+        }
         if settings.checkpoint_every == 0 || settings.commit_every == 0 {
             return Err("checkpoint and commit intervals must be positive".into());
         }
@@ -1630,7 +1714,9 @@ impl Processor {
             std::fs::create_dir_all(dir).map_err(io_err("checkpoint directory"))?;
         }
         let resumed = match (&dir, settings.resume) {
-            (Some(dir), true) => load_checkpoint(dir, &chain, settings.state, settings.shadow)?,
+            (Some(dir), true) => {
+                load_checkpoint(dir, &chain, settings.state, settings.shadow, pin)?
+            }
             (Some(dir), false) => {
                 let existing = checkpoint::list(dir).map_err(io_err("checkpoint directory"))?;
                 if let Some((h, _)) = existing.first() {
@@ -1699,6 +1785,7 @@ impl Processor {
                 summary.checkpoint = Some(start);
                 (checker, start)
             }
+            None if pin.is_some() => return Err("missing pinned state checkpoint".into()),
             None => {
                 let state = if settings.state {
                     let dir = dir.as_ref().ok_or("state replay needs a data directory")?;
@@ -1727,6 +1814,11 @@ impl Processor {
         };
         let mut checker = checker;
         checker.index_address_utxos = settings.index_address_utxos;
+        if settings.jobs > 1 {
+            if let Some(st) = checker.state.as_mut() {
+                st.profile.enable_parallel_roots();
+            }
+        }
         let store = match (&dir, settings.store) {
             (Some(dir), true) => Some(open_store(
                 dir,
@@ -1740,7 +1832,11 @@ impl Processor {
             }
             _ => None,
         };
+        if let (Some(dir), Some(_)) = (&dir, &checker.state) {
+            store::compaction::recover(dir).map_err(io_err("stale state copy"))?;
+        }
         Ok(Self {
+            compaction: Default::default(),
             verify_first: summary.resumed_from.is_some(),
             checker,
             pool: Some(pool),
@@ -1767,9 +1863,59 @@ impl Processor {
     pub fn resumed_from(&self) -> Option<u64> {
         self.summary.resumed_from
     }
+    /// Keep the normal recovery schedule and rotate the forward replay
+    /// database in the background. Tip mode retains its reorg-aware path.
+    pub fn set_compaction_interval(&mut self, heights: u64) -> Result<(), String> {
+        if heights == 0 || self.settings.archive || !self.settings.state || self.tip.is_some() {
+            return Err(
+                "background compaction needs a positive interval and non-archive stateful sync"
+                    .into(),
+            );
+        }
+        self.compaction.configure(heights);
+        Ok(())
+    }
     /// The zone block a shadow bootstrap trusted, when this run continues one.
     pub fn trusted(&self) -> Option<(Hash, u64)> {
         self.checker.trusted
+    }
+    pub fn peer_anchor(&self) -> Option<checkpoint::PeerAnchor> {
+        self.checker.peer_anchor
+    }
+    pub(crate) fn peer_resume(&self) -> Option<crate::peers::PeerResume> {
+        self.peer_anchor().map(|_| self.peer_tail())
+    }
+
+    /// Resolve partial peer batches using this chain's placement rules. This
+    /// carries no checkpoint authority and imports no state.
+    pub(crate) fn peer_tail(&self) -> crate::peers::PeerResume {
+        crate::peers::PeerResume {
+            chain: self.checker.chain.clone(),
+            caches: self.checker.caches.clone(),
+        }
+    }
+
+    /// Enable serving on stateful nodes, including a checkpoint that was
+    /// already on disk before this process started. Replay tools stay offline.
+    pub fn enable_state_service(&mut self) -> Option<crate::peer_state::StateService> {
+        let st = self.checker.state.as_mut()?;
+        let service = st.serving.get_or_insert_with(Default::default).clone();
+        service.refresh(&st.store);
+        if let Some(dir) = &self.dir {
+            let height = st.committed_height;
+            let path = checkpoint::path(dir, height);
+            if path.is_file() {
+                service.publish(
+                    &st.store,
+                    st.past.reader(),
+                    path,
+                    st.store.version,
+                    height,
+                    self.checker.chain.location(),
+                );
+            }
+        }
+        Some(service)
     }
     pub fn chain(&self) -> &Arc<Chain> {
         &self.checker.chain
@@ -1817,10 +1963,10 @@ impl Processor {
         let (mut view, live) =
             crate::rpc_view::ExportView::live(self.checker.chain.clone(), reader, head, state)?;
         view.use_warm_epochs(&self.checker.caches)?;
-        if let (true, Some(dir)) = (self.settings.state, &self.dir) {
-            view.set_state_dir(dir.clone());
-        }
         if let Some(st) = &self.checker.state {
+            if self.settings.archive {
+                view.set_archive(st.store.archive_reader());
+            }
             view.set_past_reader(st.past.reader());
         }
         self.live = Some(live.clone());
@@ -1873,6 +2019,11 @@ impl Processor {
         mut clock: impl FnMut() -> u64,
     ) -> Result<(), String> {
         self.checker.receipts = source.receipts();
+        if self.verify_first && !self.stop.load(Ordering::Relaxed) {
+            if let Some(st) = self.checker.state.as_ref() {
+                self.compaction.schedule(st, log);
+            }
+        }
         let lookahead = (self.settings.jobs * 16).max(64);
         let mut source_done = false;
         let mut source_error: Option<SourceError> = None;
@@ -1886,7 +2037,7 @@ impl Processor {
             let t = Instant::now();
             while !source_done && self.ahead.len() < lookahead {
                 match source.next() {
-                    Ok(Next::Height(height)) => self.submit(*height),
+                    Ok(Next::Height(height)) => self.submit(height)?,
                     Ok(Next::Wait) => break,
                     Ok(Next::End) => source_done = true,
                     Err(e) => {
@@ -1896,7 +2047,7 @@ impl Processor {
                 }
             }
             self.summary.timing.read_decode += t.elapsed();
-            let Some(slot) = self.ahead.pop_front() else {
+            let Some(pending) = self.ahead.pop_front() else {
                 if source_done {
                     break;
                 }
@@ -1905,6 +2056,13 @@ impl Processor {
                 source.wait(&self.stop);
                 continue;
             };
+            let t = Instant::now();
+            let (slot, done) = match pending {
+                Pending::Local(slot) => (slot, None),
+                Pending::Worker(result) => result.recv().map_err(|_| "block worker stopped")?,
+            };
+            self.summary.timing.wait_pow += t.elapsed();
+            let slot = *slot;
             if self.verify_first {
                 // The source must still hold the checkpoint's block at its height.
                 self.verify_first = false;
@@ -1921,14 +2079,6 @@ impl Processor {
                 }
                 continue;
             }
-            let t = Instant::now();
-            let done = if slot.submitted {
-                let pool = self.pool.as_mut().ok_or("proof-of-work workers stopped")?;
-                Some(pool.wait(slot.seq).map_err(|e| describe(&e))?)
-            } else {
-                None
-            };
-            self.summary.timing.wait_pow += t.elapsed();
             let t = Instant::now();
             let zone_height = slot.height.zone_height;
             let raws: [Option<(u64, Hash)>; 3] = std::array::from_fn(|c| {
@@ -2007,7 +2157,11 @@ impl Processor {
                         if let Some(store) = self.store.as_mut() {
                             store.flush(true).map_err(io_err("block store"))?;
                         }
-                        st.commit_state(h, block).map_err(io_err("state commit"))?;
+                        let commit = Instant::now();
+                        self.compaction
+                            .commit(st, h, block, log)
+                            .map_err(io_err("state commit"))?;
+                        self.summary.timing.state_commits += commit.elapsed();
                         if self.settings.archive {
                             if let Some(store) = self.store.as_mut() {
                                 let entry = blockstore::StateVersionEntry {
@@ -2026,7 +2180,7 @@ impl Processor {
                 {
                     if zone_height > keep && zone_height % 256 == 0 {
                         let _ = store
-                            .prune_below(zone_height - keep)
+                            .prune_below(prune_target(zone_height, keep, self.summary.checkpoint))
                             .map_err(io_err("block store prune"))?;
                     }
                 }
@@ -2034,6 +2188,11 @@ impl Processor {
                     && self.summary.checkpoint != Some(zone_height)
                 {
                     self.summary.checkpoint = Some(self.write_checkpoint(log)?);
+                    if !self.stop.load(Ordering::Relaxed) {
+                        if let Some(st) = self.checker.state.as_ref() {
+                            self.compaction.schedule(st, log);
+                        }
+                    }
                 }
                 self.summary.timing.ordered_checks += t.elapsed();
             }
@@ -2071,26 +2230,24 @@ impl Processor {
         Ok(())
     }
     /// Decode a height and queue its proof-of-work.
-    fn submit(&mut self, height: Height) {
-        let mut slot = decode(height, self.seq);
+    fn submit(&mut self, height: Box<Height>) -> Result<(), String> {
+        let seq = self.seq;
         self.seq += 1;
-        let resumed_head = self.summary.resumed_from == Some(slot.height.zone_height);
-        if slot.height.zone_height > 0 && !resumed_head {
-            if let (Some(Ok(zone)), Some(pool)) = (&slot.records[2], &self.pool) {
-                pool.submit(Job {
-                    seq: slot.seq,
-                    header: zone.header().clone(),
-                    uncles: zone.uncles().unwrap_or_default(),
-                });
-                slot.submitted = true;
-            }
-        }
-        self.ahead.push_back(slot);
+        let resumed_head = self.summary.resumed_from == Some(height.zone_height);
+        let pending = if height.zone_height == 0 || resumed_head {
+            Pending::Local(Box::new(decode(*height)))
+        } else {
+            let pool = self.pool.as_ref().ok_or("block workers stopped")?;
+            Pending::Worker(pool.submit_height(seq, height))
+        };
+        self.ahead.push_back(pending);
+        Ok(())
     }
     /// Stop the workers, write a final checkpoint at the highest height that
     /// passed and return the summary.
     pub fn finish(mut self, log: &Log) -> Result<Summary, String> {
         // Queued work is abandoned; the workers finish their current job.
+        self.compaction.cancel();
         self.ahead.clear();
         drop(self.pool.take());
         if let (Some(_), Some(h)) = (&self.dir, self.summary.highest_passed) {
@@ -2114,7 +2271,14 @@ impl Processor {
         Ok(self.summary)
     }
     fn write_checkpoint(&mut self, log: &Log) -> Result<u64, String> {
+        let wall = Instant::now();
         let dir = self.dir.clone().ok_or("no checkpoint directory")?;
+        // A peer may request the pivot hash as soon as its offer goes
+        // live, even when checkpoint_every is not a multiple of the
+        // normal RPC publish interval.
+        if self.live.is_some() {
+            self.publish()?;
+        }
         // The store is durable before the checkpoint that it must not trail.
         if let Some(store) = self.store.as_mut() {
             store.flush(true).map_err(io_err("block store"))?;
@@ -2126,8 +2290,11 @@ impl Processor {
         let archive = self.settings.archive;
         let state = match checker.state.as_mut() {
             Some(st) => {
-                st.commit_state(height, block)
+                let commit = Instant::now();
+                self.compaction
+                    .commit(st, height, block, log)
                     .map_err(io_err("state commit"))?;
+                self.summary.timing.state_commits += commit.elapsed();
                 if archive {
                     if let Some(store) = self.store.as_mut() {
                         let entry = blockstore::StateVersionEntry {
@@ -2139,13 +2306,16 @@ impl Processor {
                             .record_state_version(height, &entry, true)
                             .map_err(io_err("block store"))?;
                     }
-                } else {
+                } else if self.compaction.inline(st) {
+                    let copy = Instant::now();
                     copied = Some(
                         st.store
                             .compact_to(height)
                             .map_err(io_err("state compaction"))?,
                     );
                     st.rebase().map_err(io_err("state reload"))?;
+                    self.summary.timing.inline_compaction += copy.elapsed();
+                    self.compaction.inline_completed();
                 }
                 Some(st.section())
             }
@@ -2160,8 +2330,14 @@ impl Processor {
         let cp = checker.checkpoint(counters, state)?;
         let path = checkpoint::write(&dir, &cp).map_err(io_err("checkpoint write"))?;
         store::fault(&dir, "checkpoint-written", height).map_err(io_err("checkpoint write"))?;
+        publish_checkpoint(checker, &cp, &path);
         if !archive {
-            prune(&dir, checker.state.as_mut(), self.settings.keep_checkpoints)?;
+            prune(
+                &dir,
+                checker.state.as_mut(),
+                self.settings.keep_checkpoints,
+                &cp,
+            )?;
         }
         if let (Some(keep), Some(store)) = (self.settings.prune_blocks, self.store.as_mut()) {
             let _ = store
@@ -2179,6 +2355,7 @@ impl Processor {
             )),
             started.elapsed().as_secs_f64()
         ));
+        self.summary.timing.checkpoint += wall.elapsed();
         Ok(height)
     }
 }
@@ -2218,9 +2395,22 @@ fn genesis_block(slot: &Slot, receipts: bool, state: bool) -> Accepted {
         utxos: state.then(UtxoChanges::default),
     }
 }
-/// Open the block store of a checkpoint directory and bring it to the
-/// processor's start: a fresh start replaces it; a resume rolls it back to
-/// the checkpoint, or starts a new store at the checkpoint block.
+fn publish_checkpoint(checker: &Checker, cp: &Checkpoint, path: &Path) {
+    if let (Some(st), Some(section)) = (&checker.state, &cp.state) {
+        if let Some(service) = &st.serving {
+            service.publish(
+                &st.store,
+                st.past.reader(),
+                path.to_owned(),
+                section.version,
+                cp.height,
+                checker.chain.location(),
+            );
+        }
+    }
+}
+
+/// Roll a resumed store back to the checkpoint or seed a new store there.
 fn open_store(
     dir: &Path,
     checker: &mut Checker,
@@ -2239,8 +2429,13 @@ fn open_store(
                 store
                     .stage(checker.base_block()?)
                     .map_err(io_err("block store"))?;
-                if let Some(all) = checker.all_utxos() {
-                    store.seed_utxos(&all).map_err(io_err("block store"))?;
+                if let Some(st) = &checker.state {
+                    let snapshot = st.store.snapshot(st.store.version).map_err(io_err("UTXO snapshot"))?;
+                    store.seed_output_index(|put| {
+                        quai_execution::state_store::visit_utxos(&snapshot, st.state.utxos.raw_len(), |point, output| {
+                            put(point, output.address.first20())
+                        })
+                    }).map_err(io_err("checkpoint address index"))?;
                 }
                 store.flush(true).map_err(io_err("block store"))?;
             }
@@ -2470,7 +2665,7 @@ fn records_of(slot: &Slot) -> Result<[Option<Arc<Record>>; 3], Fail> {
                 n.to_string(),
             ));
         }
-        records[c.index()] = Some(Arc::new(record.clone()));
+        records[c.index()] = Some(record.clone());
     }
     Ok(records)
 }
@@ -2478,6 +2673,8 @@ impl Processor {
     /// Enter tip mode at the current head: from now on blocks come through
     /// [`Processor::offer`] and go-quai's head choice picks the head.
     pub fn enable_tip(&mut self) -> Result<(), String> {
+        // A linear catch-up copy must never cross into speculative forks.
+        self.compaction.cancel();
         let c = &mut self.checker;
         let heads = c.heads;
         let controller = c.controller.clone().ok_or("tip mode before genesis")?;
@@ -2520,7 +2717,9 @@ impl Processor {
             base_fees,
             keep: self.tip_keep,
         });
-        Ok(())
+        // Linear sync may stop between RPC publications. Surface the
+        // committed base even if the next gossip block takes a while.
+        self.publish()
     }
     /// Canonical prime, region, and zone heads formatted for the GossipSub
     /// validator so untrusted gossip cannot poison or eclipse this node.
@@ -2597,7 +2796,7 @@ impl Processor {
         if zone_raw.number <= tip.base.1 {
             return Ok(Offer::Known);
         }
-        let slot = decode(height, 0);
+        let slot = decode(height);
         let records = match records_of(&slot) {
             Ok(r) => r,
             Err(f) => return Ok(Offer::Rejected(failure_of(f, &slot))),
@@ -3150,7 +3349,7 @@ impl Processor {
             if let (Some(keep), Some(store)) = (self.settings.prune_blocks, self.store.as_mut()) {
                 if base.is_multiple_of(256) {
                     let _ = store
-                        .prune_below(base.saturating_sub(keep))
+                        .prune_below(prune_target(base, keep, self.summary.checkpoint))
                         .map_err(io_err("block store prune"))?;
                 }
             }
@@ -3216,6 +3415,7 @@ impl Processor {
             .checkpoint_at(ctx.heads, &ctx.controller, counters, state)?;
         let path = checkpoint::write(&dir, &cp).map_err(io_err("checkpoint write"))?;
         store::fault(&dir, "checkpoint-written", base).map_err(io_err("checkpoint write"))?;
+        publish_checkpoint(&self.checker, &cp, &path);
         let again = if archive {
             0
         } else {
@@ -3223,6 +3423,7 @@ impl Processor {
                 &dir,
                 self.checker.state.as_mut(),
                 self.settings.keep_checkpoints,
+                &cp,
             )?;
             if self.checker.state.is_some() {
                 self.reexecute_tip()?
@@ -3776,11 +3977,11 @@ pub fn bootstrap_checkpoint(
             }
         };
         let z = height.zone_height;
-        let slot = decode(height, 0);
+        let slot = decode(height);
         if first {
             first = false;
             let zone = match slot.records[2].as_ref() {
-                Some(Ok(r)) => Arc::new(r.clone()),
+                Some(Ok(r)) => r.clone(),
                 _ => return Err(format!("zone height {z}: no zone record")),
             };
             if zone.id() != prime.id() || zone.number(2).map_err(err)? != z {
